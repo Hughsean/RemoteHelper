@@ -309,6 +309,43 @@ fn decoded_samples(bytes: &[u8], kind: FileKind) -> Vec<(SampleIdentity, i64)> {
 }
 
 #[tokio::test]
+async fn active_connection_outlives_idle_timeout_and_closes_when_idle() {
+    let dir = TempDir::new();
+    let key = SigningKey::from_bytes(&[28; 32]);
+    let (_store, mut state, pin) = fixture(&dir.0, &key);
+    Arc::make_mut(&mut state.config)
+        .web_panel
+        .connection_timeout_secs = 2;
+    let connections = state.active_connections.clone();
+    let (mut client, mut server) = Client::connect(state, Some(&pin)).await;
+    assert!(matches!(client.login(&key, true).await, Response::Ok));
+
+    // 用原连接持续轮询 2.5 秒，跨过原先的 2 秒总寿命。
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(matches!(
+            client.history(HistoryRequest::Summary).await,
+            HistoryResponse::Summary(_)
+        ));
+    }
+
+    assert_eq!(connections.load(Ordering::Relaxed), 1);
+    assert!(timeout(Duration::from_secs(1), &mut server).await.is_err());
+    timeout(Duration::from_secs(4), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(connections.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        timeout(IO_TIMEOUT, client.socket.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
 async fn signed_history_preserves_sample_identity_across_tail_and_seal() {
     let dir = TempDir::new();
     let key = SigningKey::from_bytes(&[27; 32]);

@@ -44,7 +44,7 @@ Windows 需要 MSVC Rust 工具链、Visual Studio C++ Build Tools 和 CMake。m
 
 ### 启用远程历史
 
-在包含 `config.toml` 的部署目录中运行一次 `.\RemoteHelperServer.exe --init-server-identity`，核对输出的公钥指纹后，再不带参数启动服务端。Windows 使用部署目录的继承权限保存 `identity/server-identity.v1`；只要当前账户能写入该目录，就不需要为初始化额外提权。若使用其他账户运行服务端，请确认它能读取身份文件。不要将私钥放在共享目录或提交到 Git。
+在包含 `config.toml` 的部署目录中运行一次 `.\RemoteHelperServer.exe --init-server-identity`，核对输出的公钥指纹后，再不带参数启动服务端。Windows 下程序、配置及身份文件的访问权限由部署位置的文件系统 ACL 决定。新建的 `identity` 目录和身份文件按各自父目录的规则继承权限，服务端不设置或收紧 ACL。初始化只需当前账户具备相应目录的写权限。运行服务的账户需要能读取身份文件。不要将私钥放在共享目录或提交到 Git。
 
 ### 构建发布版本
 
@@ -70,7 +70,7 @@ Windows 部署使用 `target/release/RemoteHelperServer.exe`，从包含 `config
 | `[web_panel].authorized_keys` | 获准连接的 Base64 公钥列表 |
 | `[web_panel].startup_delay_secs` / `health_check_url` | 启动前等待时间和可选的网络检测地址 |
 | `[web_panel].max_connections` | 服务端同时接受的 TCP 连接数，默认 `100`。实时请求、历史同步和历史管理连接均计入 |
-| `[web_panel].connection_timeout_secs` | 单条 TCP 连接的最长寿命，默认 `300` 秒，包含握手时间；持续轮询也不会延长它 |
+| `[web_panel].connection_timeout_secs` | 登录后等待下一条完整请求的时限，默认 `300` 秒。持续轮询会刷新等待时间。该值也用于限制单条响应的发送时间。握手和登录共用单独的 `30` 秒时限 |
 | `[[service]].allow_web_control` | 是否允许远程客户端控制该服务 |
 | `[[service]].auto_start` | 启动策略，支持 `none`、`oneshot` 和 `continuous` |
 
@@ -101,7 +101,7 @@ cargo clippy -p App --no-deps --all-targets -- -D warnings
 ## 故障排查
 
 - **无法连接**时，检查服务端进程、监听端口和客户端输入的地址。使用 frpc 时，同时检查隧道进程。
-- **连接约每五分钟断开**时，先检查 `[web_panel].connection_timeout_secs`。客户端遇到连接读写错误时，会对只读请求重连并重试一次；若请求本身等满 5 秒，则直接报超时，下一次轮询再连接。写操作不会自动重放；报错后先刷新服务列表或相关设置，确认操作是否已生效。
+- **连接空闲后断开**时，检查 `[web_panel].connection_timeout_secs`。客户端遇到连接读写错误时，会对只读请求重连并重试一次。若请求本身等满 5 秒，则直接报超时，下一次轮询再连接。写操作不会自动重放，报错后先刷新服务列表或相关设置，确认操作是否已生效。
 - **实时监控正常但历史连不上**时，先确认服务端身份已初始化且指纹已核对，再检查 `[web_panel].max_connections`。实时连接已占用一个名额时，至少还要为历史同步预留一个名额。
 - **只有大服务列表等普通响应反复失败**时，检查是否超过客户端的 64 KiB 加密帧体接收上限。历史连接的 1 MiB 上限不适用于普通请求；重连不能解决帧过大的问题。
 - **认证失败**时，检查服务端白名单是否包含密钥文件对应的公钥，并核对密码。
