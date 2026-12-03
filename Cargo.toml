@@ -11,50 +11,54 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
-aes-gcm = "0.10"
-anyhow = "1"
-base64 = "0.22"
-clap = "4.5"
-crc32c = "0.6"
-dirs = "6.0"
-ed25519-dalek = { version = "2.2", features = ["rand_core"] }
-embed-resource = "3"
+aes-gcm = "0.11.1"
+anyhow = "1.0.105"
+base64 = "0.23.1"
+clap = "4.6.10"
+crc32c = "0.6.9"
+dirs = "7.0.0"
+ed25519-dalek = { version = "3.0.0", features = ["rand_core"] }
+embed-resource = "3.0.12"
 gpui-kit = "=0.11.0"
-hmac = "0.13"
-libc = "0.2"
-log = "0.4"
-nvml-wrapper = "0.12"
-rand = "0.10"
-rand_core = "0.10"
-raw-cpuid = "11.6"
-raw-window-handle = "0.6"
-reqwest = "0.13.2"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-sha2 = "0.11"
-sysinfo = "0.38"
-thiserror = "2"
-time = { version = "0.3", features = ["formatting", "macros", "local-offset"] }
-tokio = { version = "1", features = [
+hmac = "0.13.0"
+libc = "0.2.191"
+log = "0.4.35"
+nvml-wrapper = "0.13.0"
+rand = "0.10.4"
+rand_core = "0.10.1"
+raw-cpuid = "11.6.0"
+raw-window-handle = "0.6.2"
+reqwest = "0.13.5"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.3"
+sysinfo = "0.40.5"
+thiserror = "2.0.21"
+time = { version = "0.3.55", features = [
+  "formatting",
+  "macros",
+  "local-offset",
+] }
+tokio = { version = "1.54.1", features = [
   "rt",
   "rt-multi-thread",
   "macros",
   "time",
 ] }
-toml = "1"
-toml_edit = "0.25"
-tracing = "0.1"
-tracing-appender = "0.2"
-tracing-subscriber = { version = "0.3", features = [
+toml = "1.2.3+spec-1.1.0"
+toml_edit = "0.25.21+spec-1.1.0"
+tracing = "0.1.44"
+tracing-appender = "0.2.5"
+tracing-subscriber = { version = "0.3.23", features = [
   "env-filter",
   "time",
   "local-time",
 ] }
-winapi = "0.3"
-windows = "0.62"
-windows-sys = "0.61"
-x25519-dalek = "2.0"
-zstd = "0.13"
+winapi = "0.3.9"
+windows = "0.101.0"
+windows-sys = "0.101.0"
+x25519-dalek = "3.0.0"
+zstd = "0.14.5"
 
 # 工作区内部依赖
 client = { path = "crates/client" }

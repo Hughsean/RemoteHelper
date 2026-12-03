@@ -156,7 +156,13 @@ impl Monitor {
 
     fn run(&self, recorder: Option<RecorderHandle>) {
         let (lock, changed) = &*self.schedule;
-        let mut reader = Reader::new();
+        let mut reader = match Reader::new() {
+            Ok(reader) => reader,
+            Err(err) => {
+                tracing::error!(%err, "初始化系统监控失败");
+                return;
+            }
+        };
         let clock = Clock::new();
         let session = Session {
             session_id: rand::random(),
@@ -280,15 +286,15 @@ struct NetReading {
 }
 
 impl Reader {
-    fn new() -> Self {
-        Self {
-            sys: System::new(),
-            networks: Networks::new(),
+    fn new() -> Result<Self, sysinfo::Error> {
+        Ok(Self {
+            sys: System::new()?,
+            networks: Networks::new()?,
             last_net: None,
             nvml: None,
             nvml_retry: Instant::now(),
             sensor_hub: None,
-        }
+        })
     }
 
     fn read(
@@ -313,7 +319,7 @@ impl Reader {
                 .map_or_else(String::new, |cpu| cpu.brand().to_owned()),
             memory_usage: self.sys.used_memory(),
             total_memory: self.sys.total_memory(),
-            uptime: System::uptime(),
+            uptime: System::uptime().unwrap_or(0),
             ..Default::default()
         };
         self.networks.refresh(true);
@@ -322,7 +328,7 @@ impl Reader {
             .iter()
             .map(|(name, data)| {
                 (
-                    name.clone(),
+                    name.to_string_lossy().into_owned(),
                     (data.total_received(), data.total_transmitted()),
                 )
             })

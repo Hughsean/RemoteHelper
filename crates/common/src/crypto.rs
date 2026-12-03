@@ -1,14 +1,13 @@
 use aes_gcm::{
-    Aes256Gcm,
+    Aes256Gcm, Nonce,
     aead::consts::U12,
-    aead::generic_array::GenericArray,
     aead::{Aead, KeyInit},
 };
 use anyhow::{Result, anyhow};
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, X25519_BASEPOINT_BYTES, x25519};
 
-type AeadNonce = GenericArray<u8, U12>;
+type AeadNonce = Nonce<U12>;
 
 pub struct EphemeralSecret([u8; 32]);
 
@@ -87,7 +86,7 @@ impl CryptoSession {
         let counter_bytes = counter.to_be_bytes();
         bytes[4..12].copy_from_slice(&counter_bytes);
 
-        GenericArray::clone_from_slice(&bytes)
+        AeadNonce::from(bytes)
     }
 
     pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {

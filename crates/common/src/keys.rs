@@ -94,11 +94,11 @@ pub fn encrypt_private_key(signing_key: &SigningKey, passphrase: &str) -> Result
     let cipher = build_cipher_from_passphrase(passphrase, &salt)?;
 
     let nonce_bytes: [u8; 12] = rand::random();
-    let nonce = Nonce::from_slice(&nonce_bytes);
+    let nonce = Nonce::from(nonce_bytes);
     let priv_key_bytes = signing_key.to_bytes();
 
     let ciphertext = cipher
-        .encrypt(nonce, priv_key_bytes.as_ref())
+        .encrypt(&nonce, priv_key_bytes.as_ref())
         .map_err(|e| format!("Encryption failed: {}", e))?;
 
     Ok(KeyFile {
@@ -116,9 +116,11 @@ pub fn decrypt_private_key(key_file: &KeyFile, passphrase: &str) -> Result<Signi
         .decode(&key_file.salt)
         .map_err(|e| format!("Invalid salt format: {}", e))?;
 
-    let nonce_bytes = BASE64_STANDARD
+    let nonce_bytes: [u8; 12] = BASE64_STANDARD
         .decode(&key_file.nonce)
-        .map_err(|e| format!("Invalid nonce format: {}", e))?;
+        .map_err(|e| format!("Invalid nonce format: {}", e))?
+        .try_into()
+        .map_err(|_| "Invalid nonce length".to_string())?;
 
     let enc_priv_key = BASE64_STANDARD
         .decode(&key_file.enc_priv_key)
@@ -126,10 +128,10 @@ pub fn decrypt_private_key(key_file: &KeyFile, passphrase: &str) -> Result<Signi
 
     // 从密码派生密钥并构造 cipher
     let cipher = build_cipher_from_passphrase(passphrase, &salt)?;
-    let nonce = Nonce::from_slice(&nonce_bytes);
+    let nonce = Nonce::from(nonce_bytes);
 
     let plaintext = cipher
-        .decrypt(nonce, enc_priv_key.as_ref())
+        .decrypt(&nonce, enc_priv_key.as_ref())
         .map_err(|_| "Decryption failed. Wrong password?".to_string())?;
 
     // 构造 SigningKey
