@@ -384,7 +384,7 @@ impl RemoteHelper {
                 .flex_1()
                 .disabled(disabled)
                 .h(px(38.))
-                .rounded(px(8.))
+                .rounded(px(if cx.theme().is_dark() { 4. } else { 8. }))
                 .loading(pending)
                 .label(if pending {
                     "正在连接…"
@@ -413,7 +413,7 @@ impl RemoteHelper {
         let card = panel(cx)
             .w(px(480.))
             .max_w_full()
-            .rounded(px(16.))
+            .rounded(px(if cx.theme().is_dark() { 8. } else { 16. }))
             .shadow_sm()
             .flex_shrink_0()
             .p_7()

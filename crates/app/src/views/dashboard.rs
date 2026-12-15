@@ -14,6 +14,7 @@ use gpui_kit::component::{
     menu::{DropdownMenu, PopupMenuItem},
     v_flex,
 };
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::{
     sync::Arc,
@@ -463,7 +464,12 @@ impl Dashboard {
     }
 
     fn render_chart(&self, cx: &App) -> Div {
-        panel(cx)
+        let chart = if cx.theme().is_dark() {
+            v_flex().border_t_1().border_color(cx.theme().border)
+        } else {
+            panel(cx)
+        };
+        chart
             .flex_grow_1()
             .flex_shrink_0()
             .gap_3()
@@ -544,8 +550,7 @@ impl Render for Dashboard {
             .id("dashboard-scroll")
             .size_full()
             .overflow_y_scroll()
-            .gap_3()
-            .p_4()
+            .when(!cx.theme().is_dark(), |view| view.gap_3().p_4())
             // 卡片有独立的通知边界和确定的高度，趋势图动画帧可直接复用其布局和绘制。
             .child(
                 self.metrics.clone().cached(
@@ -584,7 +589,12 @@ impl Render for MetricCards {
             std::sync::LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
         let info = self.latest.as_ref();
         let divider = cx.theme().border;
-        panel(cx)
+        let metrics = if cx.theme().is_dark() {
+            h_flex()
+        } else {
+            panel(cx)
+        };
+        metrics
             .size_full()
             .flex_row()
             .items_stretch()

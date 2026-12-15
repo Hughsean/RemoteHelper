@@ -82,9 +82,17 @@ pub(crate) fn trend_title() -> impl IntoElement {
         })
 }
 
-/// 导航按钮配色：激活时用强调色，否则是幽灵按钮。
+/// 深色导航用中性选中底色，强调色只用于当前位置或选项。
 pub(crate) fn nav_variant(active: bool, cx: &App) -> ButtonVariant {
-    if active {
+    if active && cx.theme().is_dark() {
+        ButtonVariant::Custom(
+            ButtonCustomVariant::new(cx)
+                .color(white().opacity(0.40))
+                .foreground(cx.theme().primary)
+                .hover(white().opacity(0.105))
+                .active(cx.theme().list_hover),
+        )
+    } else if active {
         let accent = cx.theme().primary;
         ButtonVariant::Custom(
             ButtonCustomVariant::new(cx)
@@ -117,7 +125,7 @@ pub(crate) fn panel(cx: &App) -> Div {
         .min_w_0()
         .gap_3()
         .p_3()
-        .rounded(px(12.))
+        .rounded(px(if cx.theme().is_dark() { 6. } else { 12. }))
         .border_1()
         .border_color(cx.theme().border)
         .bg(cx.theme().group_box)

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.1] - 2026-12-16
+
+### 改进
+
+- 深色模式采用 Windows 11 任务管理器风格。左侧导航可展开，主机和刷新间隔移到顶部，服务列表使用紧凑行和列分隔线。浅色模式保留顶部导航。
+- 刷新列表或操作服务时，按钮保持原有外观，鼠标显示禁止操作光标，避免重复点击和整页闪烁。
+- macOS 本地构建和标签发布共用 `build.sh`，明确指定 Apple Silicon 目标。新增 GitHub Actions 检查应用打包和临时签名。
+
 ## [4.0.0] - 2026-12-16
 
 ### 升级说明
@@ -302,7 +310,8 @@ The following features are planned for future releases:
 
 ---
 
-[Unreleased]: https://github.com/Hughsean/RemoteHelper/compare/v4.0.0...HEAD
+[Unreleased]: https://github.com/Hughsean/RemoteHelper/compare/v4.0.1...HEAD
+[4.0.1]: https://github.com/Hughsean/RemoteHelper/compare/v4.0.0...v4.0.1
 [4.0.0]: https://github.com/Hughsean/RemoteHelper/compare/v3.0.0...v4.0.0
 [3.0.0]: https://github.com/Hughsean/RemoteHelper/compare/v2.3.1...v3.0.0
 [2.3.1]: https://github.com/Hughsean/RemoteHelper/releases/tag/v2.3.1

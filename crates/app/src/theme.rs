@@ -18,16 +18,16 @@ struct Palette {
 }
 
 const DARK: Palette = Palette {
-    background: 0x10151e,
-    ink: 0xeff4fc,
-    muted_ink: 0xa8b5c9,
-    accent: 0x86b4ff,
-    on_accent: 0x0b2347,
-    flyout: 0x222c3b,
-    success: 0x63d598,
-    danger: 0xff8275,
-    on_danger: 0x35120d,
-    metrics: [0x78acff, 0x56d9bf, 0xc09bff],
+    background: 0x191919,
+    ink: 0xffffff,
+    muted_ink: 0xc5c5c5,
+    accent: 0x60cdff,
+    on_accent: 0x000000,
+    flyout: 0x2c2c2c,
+    success: 0x6ccb5f,
+    danger: 0xff99a4,
+    on_danger: 0x000000,
+    metrics: [0x5cc2ed, 0xb494f3, 0x6cd9c7],
 };
 
 const LIGHT: Palette = Palette {
@@ -104,18 +104,24 @@ fn apply(mode: ThemeMode, cx: &mut App) {
     let ink = color(palette.ink);
     let accent = color(palette.accent);
     let layer = if dark {
-        color(0x1d2736).opacity(0.86)
+        color(0x202020)
     } else {
         white().opacity(0.88)
     };
-    let hover = contrast.opacity(if dark { 0.075 } else { 0.055 });
-    let pressed = contrast.opacity(if dark { 0.11 } else { 0.085 });
-    let stroke = ink.opacity(if dark { 0.105 } else { 0.115 });
+    let hover = contrast.opacity(if dark { 0.06 } else { 0.055 });
+    let pressed = contrast.opacity(if dark { 0.04 } else { 0.085 });
+    let stroke = if dark {
+        color(0x2d2d2d)
+    } else {
+        ink.opacity(0.115)
+    };
 
     Theme::update(cx, |theme| {
         theme.notification.placement = Anchor::BottomRight;
         theme.notification.max_items = 4;
         theme.notification.width = px(344.);
+        theme.radius = px(if dark { 4. } else { 6. });
+        theme.shadow = !dark;
         let colors = &mut theme.colors;
         colors.background = color(palette.background);
         colors.foreground = ink;
@@ -124,12 +130,12 @@ fn apply(mode: ThemeMode, cx: &mut App) {
         colors.group_box = layer;
         colors.group_box_foreground = ink;
         colors.border = stroke;
-        colors.input = ink.opacity(0.20);
+        colors.input = ink.opacity(if dark { 0.105 } else { 0.20 });
         colors.ring = accent;
         colors.primary = accent;
         colors.primary_foreground = color(palette.on_accent);
-        colors.primary_hover = accent.blend(contrast.opacity(0.10));
-        colors.primary_active = accent.blend(contrast.opacity(0.18));
+        colors.primary_hover = accent.blend(black().opacity(0.10));
+        colors.primary_active = accent.blend(black().opacity(0.18));
         // Kit 1.0 的实心按钮单独使用 button_* 色值。
         colors.button_primary = accent;
         colors.button_primary_foreground = colors.primary_foreground;
@@ -143,14 +149,18 @@ fn apply(mode: ThemeMode, cx: &mut App) {
         colors.accent_foreground = ink;
         colors.popover = color(palette.flyout).opacity(0.97);
         colors.popover_foreground = ink;
-        colors.title_bar = transparent;
+        colors.title_bar = if dark { color(0x1e2023) } else { transparent };
         colors.title_bar_border = stroke;
         colors.selection = accent.opacity(0.22);
         colors.list = transparent;
         colors.list_even = transparent;
         colors.list_head = layer;
         colors.list_hover = hover;
-        colors.list_active = accent.opacity(0.14);
+        colors.list_active = if dark {
+            white().opacity(0.08)
+        } else {
+            accent.opacity(0.14)
+        };
         colors.list_active_border = accent.opacity(0.35);
         colors.scrollbar = transparent;
         colors.scrollbar_thumb = contrast.opacity(0.20);
@@ -171,21 +181,20 @@ fn apply(mode: ThemeMode, cx: &mut App) {
         colors.button_danger_hover = colors.danger_hover;
         colors.button_danger_active = colors.danger_active;
         [colors.chart_1, colors.chart_2, colors.chart_3] = palette.metrics.map(color);
-        colors.chart_grid = ink.opacity(0.105);
+        colors.chart_grid = if dark { stroke } else { ink.opacity(0.105) };
     });
 }
 
 /// 底色着色后仍能露出原生材质；纯色窗口直接使用主题底色。
 fn window_tint(cx: &App) -> Hsla {
     let theme = cx.theme();
-    let opacity = if window_background(cx) == WindowBackgroundAppearance::Opaque {
-        1.
-    } else if theme.is_dark() {
-        0.64
+    let opaque = window_background(cx) == WindowBackgroundAppearance::Opaque;
+    if theme.is_dark() {
+        // 磨砂只透过标题栏和导航栏，内容区使用固定的深灰底色。
+        theme.title_bar.opacity(if opaque { 1. } else { 0.91 })
     } else {
-        0.87
-    };
-    theme.background.opacity(opacity)
+        theme.background.opacity(if opaque { 1. } else { 0.87 })
+    }
 }
 
 pub(crate) fn window_background(cx: &App) -> WindowBackgroundAppearance {

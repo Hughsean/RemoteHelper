@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "App"
-version = "4.0.0"
+version = "4.0.1"
 dependencies = [
  "client",
  "common",
@@ -23,7 +23,7 @@ dependencies = [
 
 [[package]]
 name = "RemoteHelperServer"
-version = "4.0.0"
+version = "4.0.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",

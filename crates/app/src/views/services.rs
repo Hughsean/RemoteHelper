@@ -14,6 +14,7 @@ use gpui_kit::component::{
     tooltip::Tooltip,
     v_flex,
 };
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::ops::Range;
 use std::time::Duration;
@@ -38,25 +39,39 @@ impl Drop for Services {
 
 // 表头和数据行共享列宽，窗口缩小时只收缩服务名。
 fn service_columns(
+    cx: &App,
     name: impl IntoElement,
     status: impl IntoElement,
     pid: impl IntoElement,
     actions: impl IntoElement,
 ) -> Div {
+    let dark = cx.theme().is_dark();
+    let column = |width| {
+        h_flex().w(px(width)).flex_shrink_0().when(dark, |cell| {
+            cell.h_full()
+                .pl_3()
+                .border_l_1()
+                .border_color(cx.theme().border)
+        })
+    };
     h_flex()
         .w_full()
         .px_4()
-        .gap_3()
-        .child(div().flex_1().min_w_0().child(name))
-        .child(div().w(px(104.)).flex_shrink_0().child(status))
-        .child(div().w(px(108.)).flex_shrink_0().child(pid))
+        .when(!dark, |row| row.gap_3())
         .child(
-            h_flex()
-                .w(px(152.))
-                .flex_shrink_0()
-                .justify_end()
-                .child(actions),
+            div()
+                .flex_1()
+                .min_w_0()
+                .when(dark, |cell| cell.pr_3())
+                .child(name),
         )
+        .child(column(104.).child(status))
+        .child(
+            column(108.)
+                .when(dark, |cell| cell.pr_3().justify_end())
+                .child(pid),
+        )
+        .child(column(152.).justify_end().child(actions))
 }
 
 impl Services {
@@ -165,7 +180,27 @@ impl Services {
         first_field.update(cx, |input, cx| input.focus(window, cx));
     }
 
+    fn action_button(
+        &self,
+        button: Button,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Button {
+        if self.pending.is_none() {
+            return button.on_click(on_click);
+        }
+
+        // 保留按钮和悬停配色，只拦截交互，避免短请求让整页按钮同时变灰再恢复。
+        button
+            .cursor_not_allowed()
+            .tab_stop(false)
+            .capture_any_mouse_down(|_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+    }
+
     fn render_service(&self, service: &ServiceInfo, cx: &mut Context<Self>) -> AnyElement {
+        let dark = cx.theme().is_dark();
         let id = service.id;
         let running = service.running;
         let status = if running { "运行中" } else { "已停止" };
@@ -189,49 +224,73 @@ impl Services {
             .children(controls.into_iter().flatten().map(|(key, label, action)| {
                 let button = Button::new((key, id))
                     .small()
-                    .label(label)
-                    .disabled(self.pending.is_some());
-                let button = match action {
-                    ServiceAction::Start => button.primary().outline(),
-                    ServiceAction::Restart => button.ghost(),
-                    ServiceAction::Stop => button.danger().outline(),
+                    .when(dark, |button| button.xsmall().h(px(24.)).px_2())
+                    .label(label);
+                let button = match (&action, dark) {
+                    (ServiceAction::Start, true) => button.ghost().icon(IconName::Play),
+                    (ServiceAction::Restart, true) => button.ghost().icon(IconName::RotateCw),
+                    (ServiceAction::Stop, true) => button.ghost().icon(IconName::Square),
+                    (ServiceAction::Start, false) => button.primary().outline(),
+                    (ServiceAction::Restart, false) => button.ghost(),
+                    (ServiceAction::Stop, false) => button.danger().outline(),
                 };
-                button.on_click(cx.listener(move |view, _, window, cx| {
-                    view.run(
-                        Request::ControlService {
-                            id,
-                            action: action.clone(),
-                        },
-                        None,
-                        window,
-                        cx,
-                    );
-                }))
+                self.action_button(
+                    button,
+                    cx.listener(move |view, _, window, cx| {
+                        view.run(
+                            Request::ControlService {
+                                id,
+                                action: action.clone(),
+                            },
+                            None,
+                            window,
+                            cx,
+                        );
+                    }),
+                )
             }));
         service_columns(
-            div()
-                .id(("service-name", id))
-                .truncate()
-                .font_medium()
-                .child(name.clone())
-                .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx)),
+            cx,
             h_flex()
                 .gap_2()
-                .text_color(status_color)
+                .when(dark, |row| {
+                    row.child(
+                        Icon::from(IconName::Server)
+                            .small()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                })
+                .child(
+                    div()
+                        .id(("service-name", id))
+                        .min_w_0()
+                        .truncate()
+                        .when(!dark, |name| name.font_medium())
+                        .child(name.clone())
+                        .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx)),
+                ),
+            h_flex()
+                .gap_2()
+                .when(!dark, |cell| cell.text_color(status_color))
                 .child(div().size_1p5().rounded_full().bg(status_color))
                 .child(status),
-            div().text_color(cx.theme().muted_foreground).child(
-                service
-                    .pid
-                    .map_or_else(|| "—".into(), |pid| pid.to_string()),
-            ),
+            div()
+                .when(!dark, |cell| cell.text_color(cx.theme().muted_foreground))
+                .child(
+                    service
+                        .pid
+                        .map_or_else(|| "—".into(), |pid| pid.to_string()),
+                ),
             actions,
         )
         .id(("service", id))
-        .h(px(52.))
-        .text_sm()
-        .border_t_1()
-        .border_color(cx.theme().border)
+        .when(dark, |row| row.h(px(29.)).text_xs())
+        .when(!dark, |row| {
+            row.h(px(52.))
+                .text_sm()
+                .border_t_1()
+                .border_color(cx.theme().border)
+        })
         .hover(|row| row.bg(cx.theme().list_hover))
         .into_any_element()
     }
@@ -252,21 +311,29 @@ impl Services {
         .track_scroll(&self.scroll)
         .size_full();
 
-        panel(cx)
-            .p_0()
-            .gap_0()
-            .min_h_0()
-            .flex_1()
-            .overflow_hidden()
-            .child(
-                service_columns("服务名称", "状态", "PID", "操作")
-                    .h(px(36.))
-                    .flex_shrink_0()
-                    .text_xs()
+        let header = service_columns(cx, "服务名称", "状态", "PID", "操作")
+            .h(px(36.))
+            .flex_shrink_0()
+            .text_xs();
+        let (table, header) = if cx.theme().is_dark() {
+            (
+                v_flex().pt_2(),
+                header.border_b_1().border_color(cx.theme().border),
+            )
+        } else {
+            (
+                panel(cx).p_0().gap_0(),
+                header
                     .font_medium()
                     .text_color(cx.theme().muted_foreground)
                     .bg(cx.theme().muted),
             )
+        };
+        table
+            .min_h_0()
+            .flex_1()
+            .overflow_hidden()
+            .child(header)
             .child(
                 div()
                     .relative()
@@ -289,9 +356,25 @@ impl Services {
 
 impl Render for Services {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let dark = cx.theme().is_dark();
+        let refresh = self.action_button(
+            Button::new("refresh-services")
+                .icon(Icon::from(IconName::RefreshCw))
+                .when(dark, |button| button.ghost().xsmall().h(px(30.)).px_2())
+                .label("刷新"),
+            cx.listener(|view, _, window, cx| view.refresh(window, cx)),
+        );
+        let add = self.action_button(
+            Button::new("add-service")
+                .icon(Icon::from(IconName::Plus))
+                .label("添加服务")
+                .when(dark, |button| button.ghost().xsmall().h(px(30.)).px_2())
+                .when(!dark, |button| button.primary()),
+            cx.listener(Self::open_form),
+        );
         let list = match &self.services {
             Some(services) if !services.is_empty() => self.service_table(services.len(), cx),
-            _ => panel(cx)
+            _ => (if dark { v_flex() } else { panel(cx) })
                 .flex_1()
                 .justify_center()
                 .items_center()
@@ -315,16 +398,28 @@ impl Render for Services {
         };
         v_flex()
             .size_full()
-            .p_4()
-            .gap_3()
+            .when(!dark, |view| view.p_4().gap_3())
             .child(
                 h_flex()
                     .flex_shrink_0()
                     .gap_3()
-                    .child(div().text_lg().font_semibold().child("服务管理"))
+                    .when(dark, |bar| {
+                        bar.h(px(50.))
+                            .px_4()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                    })
+                    .child(
+                        div()
+                            .text_lg()
+                            .when(dark, |title| title.text_size(px(16.)))
+                            .font_semibold()
+                            .child("服务管理"),
+                    )
                     .children(self.services.as_ref().map(|services| {
                         div()
                             .text_sm()
+                            .when(dark, |count| count.text_xs())
                             .text_color(cx.theme().muted_foreground)
                             .child(format!("共 {} 项", services.len()))
                     }))
@@ -332,23 +427,11 @@ impl Render for Services {
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(
-                                Button::new("refresh-services")
-                                    .icon(Icon::from(IconName::RefreshCw))
-                                    .label("刷新")
-                                    .disabled(self.pending.is_some())
-                                    .on_click(
-                                        cx.listener(|view, _, window, cx| view.refresh(window, cx)),
-                                    ),
-                            )
-                            .child(
-                                Button::new("add-service")
-                                    .icon(Icon::from(IconName::Plus))
-                                    .label("添加服务")
-                                    .primary()
-                                    .disabled(self.pending.is_some())
-                                    .on_click(cx.listener(Self::open_form)),
-                            ),
+                            .child(refresh)
+                            .when(dark, |bar| {
+                                bar.child(div().w(px(1.)).h(px(22.)).bg(cx.theme().border))
+                            })
+                            .child(add),
                     ),
             )
             .child(list)

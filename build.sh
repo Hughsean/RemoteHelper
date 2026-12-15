@@ -30,9 +30,9 @@ for arg in "$@"; do
   esac
 done
 
-host_arch=$(uname -m)
-if [[ "${host_arch}" != "arm64" ]]; then
-  echo "此脚本只构建 Apple Silicon (arm64) 版；当前主机是 ${host_arch}。" >&2
+host=$(uname -sm)
+if [[ "$host" != "Darwin arm64" ]]; then
+  echo "请在 Apple Silicon Mac 的原生终端中构建；当前环境为 ${host}。" >&2
   exit 1
 fi
 
@@ -49,23 +49,23 @@ deployment_target=15.0
 export MACOSX_DEPLOYMENT_TARGET="$deployment_target"
 
 package_id=$(cargo pkgid --locked -p App)
-version="${package_id##*@}"
+version="${package_id##*#}"
+version="${version##*@}"
 bundle_version="${version%%+*}"
 bundle_version="${bundle_version%%-*}"
 
 printf '构建 RemoteHelper %s（macOS %s+）...\n' "$version" "$deployment_target"
 
-# 固定 target 目录，避免 ~/.cargo/config.toml 里的 build.target-dir 改变产物位置。
-unset CARGO_BUILD_TARGET
-cargo build --locked --release -p App --target-dir "$repo_root/target"
+# 显式指定架构和产物目录，避免用户的 Cargo 配置让脚本打包旧的本机产物。
+target=aarch64-apple-darwin
+cargo build --locked --release -p App --target "$target" --target-dir "$repo_root/target"
 
-binary="$repo_root/target/release/App"
+binary="$repo_root/target/$target/release/App"
 if [[ ! -x "${binary}" ]]; then
   echo "未找到构建产物：${binary}" >&2
-  echo "如果 Cargo 配置了 build.target，请取消后再运行。" >&2
   exit 1
 fi
-if ! file "${binary}" | grep -q 'arm64'; then
+if ! file -b "${binary}" | grep -q 'arm64'; then
   echo "构建产物不是 arm64：$(file -b "${binary}")" >&2
   exit 1
 fi

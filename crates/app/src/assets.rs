@@ -67,6 +67,10 @@ mod tests {
             IconName::Info,
             IconName::ChevronDown,
             IconName::Check,
+            IconName::Menu,
+            IconName::Play,
+            IconName::RotateCw,
+            IconName::Square,
         ] {
             let path = icon.path();
             let svg = AppAssets

@@ -92,8 +92,9 @@ struct Session {
     client: Option<Client>,
     sources: HistorySources,
     connection_status: Entity<ConnectionStatus>,
-    toolbar: Entity<SessionBar>,
-    footer: Entity<SessionBar>,
+    nav_expanded: bool,
+    navigation: Entity<SessionBar>,
+    host_bar: Entity<SessionBar>,
 }
 
 struct SessionStart {
@@ -299,11 +300,12 @@ impl RemoteHelper {
             }
         });
         let owner = cx.entity();
-        let toolbar = cx.new(|cx| SessionBar::new(&owner, None, cx));
-        let footer = cx.new(|cx| SessionBar::new(&owner, Some(&dashboard), cx));
+        let navigation = cx.new(|cx| SessionBar::new(&owner, None, cx));
+        let host_bar = cx.new(|cx| SessionBar::new(&owner, Some(&dashboard), cx));
         self.session = Some(Session {
-            toolbar,
-            footer,
+            nav_expanded: false,
+            navigation,
+            host_bar,
             address,
             page,
             dashboard,
@@ -533,10 +535,10 @@ fn slide_in(content: AnyElement, slide: Option<PageSlide>, cx: &App) -> AnyEleme
         .into_any_element()
 }
 
-/// 趋势动画不改变导航或底栏。只在切页、状态或刷新间隔变化时重建这些控件。
+/// 趋势动画不改变导航或主机栏。只在切页、状态或刷新间隔变化时重建这些控件。
 struct SessionBar {
     owner: WeakEntity<RemoteHelper>,
-    is_footer: bool,
+    is_host: bool,
 }
 
 impl SessionBar {
@@ -551,7 +553,7 @@ impl SessionBar {
         }
         Self {
             owner: owner.downgrade(),
-            is_footer: interval_source.is_some(),
+            is_host: interval_source.is_some(),
         }
     }
 }
@@ -565,14 +567,12 @@ impl Render for SessionBar {
             return div();
         };
         let offline = session.sources.offline.is_some();
-        let bar = h_flex()
-            .size_full()
-            .px_4()
-            .gap_2()
-            .border_color(cx.theme().border);
-        if self.is_footer {
-            return bar
-                .border_t_1()
+        let dark = cx.theme().is_dark();
+        let host = || {
+            h_flex()
+                .min_w_0()
+                .flex_1()
+                .gap_2()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
                 .child(Icon::from(IconName::Server).small())
@@ -583,27 +583,80 @@ impl Render for SessionBar {
                         .truncate()
                         .child(session.address.clone()),
                 )
-                .children(
-                    (session.page == Page::Dashboard && !offline)
-                        .then(|| Dashboard::interval_control(&session.dashboard, cx)),
-                );
-        }
-        let tab = |page, id: &'static str, label: &'static str, icon: IconName| {
-            Button::new(id)
-                .small()
-                .h(px(32.))
-                .px_3()
-                .rounded(px(8.))
-                .icon(Icon::from(icon))
-                .label(label)
-                .with_variant(nav_variant(session.page == page, cx))
         };
-        bar.border_b_1()
-            .bg(cx.theme().group_box.opacity(0.62))
-            .child(brand_mark(28., cx))
-            .child(div().text_sm().font_semibold().child("RemoteHelper"))
-            .child(div().mx_2().w(px(1.)).h(px(18.)).bg(cx.theme().border))
-            .child(
+        let interval = || {
+            (session.page == Page::Dashboard && !offline)
+                .then(|| Dashboard::interval_control(&session.dashboard, cx))
+        };
+        let bar = h_flex()
+            .size_full()
+            .px_4()
+            .gap_2()
+            .border_color(cx.theme().border);
+        if self.is_host && !dark {
+            return bar.border_t_1().child(host()).children(interval());
+        }
+
+        let navigation = || {
+            let expanded = session.nav_expanded;
+            let tab = |page, id: &'static str, label: &'static str, icon: IconName| {
+                let active = session.page == page;
+                let button = Button::new(id)
+                    .small()
+                    .with_variant(nav_variant(active, cx));
+                if !dark {
+                    return button
+                        .h(px(32.))
+                        .px_3()
+                        .rounded(px(8.))
+                        .icon(icon)
+                        .label(label);
+                }
+                button
+                    .h(px(36.))
+                    .px_0()
+                    .w_full()
+                    .rounded(px(4.))
+                    .text_color(cx.theme().foreground)
+                    .accessibility_label(label)
+                    .when(!expanded, |button| button.tooltip(label))
+                    .child(
+                        h_flex()
+                            .size_full()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .w(px(3.))
+                                    .h(px(16.))
+                                    .rounded_full()
+                                    .when(active, |mark| mark.bg(cx.theme().primary)),
+                            )
+                            .child(Icon::from(icon).size(px(16.)))
+                            .when(expanded, |item| item.child(div().pl_1().child(label))),
+                    )
+            };
+            let nav = if dark {
+                v_flex().size_full().px(px(4.)).py_1().gap_1().child(
+                    Button::new("toggle-navigation")
+                        .ghost()
+                        .size(px(32.))
+                        .icon(IconName::Menu)
+                        .tooltip(if expanded {
+                            "收起导航"
+                        } else {
+                            "展开导航"
+                        })
+                        .on_click(window.listener_for(&owner, |view, _, _, cx| {
+                            if let Some(session) = &mut view.session {
+                                session.nav_expanded = !session.nav_expanded;
+                                cx.notify();
+                            }
+                        })),
+                )
+            } else {
+                h_flex().gap_2()
+            };
+            nav.child(
                 tab(Page::Dashboard, "dashboard", "监控", IconName::Activity)
                     .on_click(window.listener_for(&owner, RemoteHelper::show_dashboard)),
             )
@@ -611,36 +664,72 @@ impl Render for SessionBar {
                 tab(Page::Services, "services", "服务", IconName::Boxes)
                     .on_click(window.listener_for(&owner, RemoteHelper::show_services))
             }))
+            .when(dark, |nav| nav.child(div().flex_1()))
             .child(
                 tab(Page::Settings, "settings", "设置", IconName::Settings)
                     .on_click(window.listener_for(&owner, RemoteHelper::show_settings)),
             )
-            .child(div().flex_1())
-            .when(offline, |bar| {
-                bar.child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("离线历史"),
-                )
-            })
-            .when(!offline, |bar| bar.child(session.connection_status.clone()))
-            .child(
-                Button::new("leave-session")
-                    .label(if offline {
-                        "返回登录"
-                    } else {
-                        "切换主机"
-                    })
-                    .icon(Icon::from(if offline {
-                        IconName::ArrowLeft
-                    } else {
-                        IconName::ArrowRightLeft
-                    }))
-                    .ghost()
-                    .small()
-                    .on_click(window.listener_for(&owner, RemoteHelper::leave_session)),
+        };
+        if dark && !self.is_host {
+            return navigation();
+        }
+
+        bar.when(!dark, |bar| {
+            bar.border_b_1().bg(cx.theme().group_box.opacity(0.62))
+        })
+        .when(dark, |bar| bar.px_2())
+        .child(brand_mark(if dark { 18. } else { 28. }, cx))
+        .child(
+            div()
+                .text_sm()
+                .when(dark, |title| title.text_xs())
+                .when(!dark, |title| title.font_semibold())
+                .child("RemoteHelper"),
+        )
+        .when(!dark, |bar| {
+            bar.child(div().mx_2().w(px(1.)).h(px(18.)).bg(cx.theme().border))
+                .child(navigation())
+        })
+        .child(div().flex_1())
+        .when(dark, |bar| {
+            bar.child(
+                host()
+                    .flex_basis(px(376.))
+                    .max_w(px(376.))
+                    .h(px(28.))
+                    .px_3()
+                    .rounded(px(4.))
+                    .bg(cx.theme().muted),
             )
+            .child(div().flex_1())
+            .children(interval())
+        })
+        .when(offline, |bar| {
+            bar.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("离线历史"),
+            )
+        })
+        .when(!offline, |bar| bar.child(session.connection_status.clone()))
+        .child(
+            Button::new("leave-session")
+                .label(if offline {
+                    "返回登录"
+                } else {
+                    "切换主机"
+                })
+                .icon(Icon::from(if offline {
+                    IconName::ArrowLeft
+                } else {
+                    IconName::ArrowRightLeft
+                }))
+                .ghost()
+                .small()
+                .when(dark, |button| button.xsmall().h(px(28.)).px_2())
+                .on_click(window.listener_for(&owner, RemoteHelper::leave_session)),
+        )
     }
 }
 
@@ -748,16 +837,42 @@ impl Render for RemoteHelper {
                     Page::Services => session.services.clone().unwrap().into_any_element(),
                     Page::Settings => self.settings.clone().into_any_element(),
                 };
-                let content = v_flex()
-                    .size_full()
-                    .child(session.toolbar.clone().cached(bar(52.)))
-                    .child(div().min_h_0().w_full().flex_1().child(slide_in(
-                        page,
-                        self.slide.filter(|slide| !slide.whole_view),
-                        cx,
-                    )))
-                    .child(session.footer.clone().cached(bar(32.)))
-                    .into_any_element();
+                let page = div().min_h_0().min_w_0().flex_1().child(slide_in(
+                    page,
+                    self.slide.filter(|slide| !slide.whole_view),
+                    cx,
+                ));
+                let frame = v_flex().size_full();
+                let content = if cx.theme().is_dark() {
+                    let width = if session.nav_expanded { 156. } else { 40. };
+                    frame
+                        .child(session.host_bar.clone().cached(bar(40.)))
+                        .child(
+                            h_flex()
+                                .items_stretch()
+                                .min_h_0()
+                                .flex_1()
+                                .child(
+                                    session.navigation.clone().cached(
+                                        StyleRefinement::default()
+                                            .w(px(width))
+                                            .h_full()
+                                            .flex_shrink_0(),
+                                    ),
+                                )
+                                .child(
+                                    page.bg(cx.theme().background)
+                                        .rounded_tl(px(8.))
+                                        .overflow_hidden(),
+                                ),
+                        )
+                } else {
+                    frame
+                        .child(session.navigation.clone().cached(bar(52.)))
+                        .child(page)
+                        .child(session.host_bar.clone().cached(bar(32.)))
+                }
+                .into_any_element();
                 slide_in(content, self.slide.filter(|slide| slide.whole_view), cx)
             }
         };

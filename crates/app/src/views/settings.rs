@@ -422,7 +422,7 @@ impl Render for Settings {
                     .small()
                     .with_variant(nav_variant(self.section == section, cx))
                     .h(px(36.))
-                    .rounded(px(8.))
+                    .rounded(px(if cx.theme().is_dark() { 4. } else { 8. }))
                     .accessibility_label(section.title())
                     .child(
                         h_flex()

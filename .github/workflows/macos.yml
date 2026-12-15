@@ -1,0 +1,24 @@
+name: macOS build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [Main]
+    paths:
+      - build.sh
+      - .github/workflows/macos.yml
+      - Cargo.lock
+      - crates/app/src/shortcuts.rs
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and verify Apple Silicon app
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+      - run: ./build.sh --no-open
