@@ -19,6 +19,8 @@ pub use cache::{HistoryCache, SavedHistory};
 pub use sync::HistorySync;
 
 const DAY_MS: i64 = 86_400_000;
+// 最慢采样周期 60 秒，图表最多连接三个周期内的相邻点。
+const ADJACENT_MS: i64 = 3 * 60_000;
 const HEADER: u64 = ::history::DAY_HEADER_LEN as u64;
 const MIB: u64 = 1024 * 1024;
 const MAX_DIRECTORY_ENTRIES: usize = 32_768;
@@ -71,7 +73,7 @@ impl Default for CachePolicy {
             retention_days: 30,
             retention_bytes: 512 * MIB,
             memory_bytes: 32 * MIB,
-            prefetch_days: 7,
+            prefetch_days: 0,
             refresh_interval: Duration::from_secs(60),
             trend_window_ms: 300_000,
         }
@@ -145,6 +147,7 @@ pub struct LocalCoverage {
 pub enum SyncStatus {
     #[default]
     Never,
+    Offline,
     InProgress,
     Synced {
         at_ms: i64,
@@ -171,7 +174,7 @@ pub struct HistoryQuery {
     pub summary: Option<HistorySummary>,
     pub directories: Vec<DirectorySnapshot>,
     pub status: SyncStatus,
-    pub tail_through: Option<common::history_api::TailCursor>,
+    pub tail_ranges: Vec<(TimeRange, common::history_api::TailCursor)>,
     pub local_extent: Option<TimeRange>,
     pub cache_bytes: u64,
     pub warnings: Vec<String>,
@@ -179,8 +182,10 @@ pub struct HistoryQuery {
 }
 
 fn now_ms() -> i64 {
-    let now = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
-    now.clamp(i64::MIN.into(), i64::MAX.into()) as i64
+    std::time::UNIX_EPOCH
+        .elapsed()
+        .unwrap_or_default()
+        .as_millis() as i64
 }
 
 fn check_range(range: TimeRange) -> HistoryResult<()> {
@@ -188,6 +193,13 @@ fn check_range(range: TimeRange) -> HistoryResult<()> {
         return Err(HistoryError::Protocol("查询范围必须是非空半开区间"));
     }
     Ok(())
+}
+
+fn with_neighbors(range: TimeRange) -> TimeRange {
+    TimeRange {
+        from: range.from.saturating_sub(ADJACENT_MS),
+        to: range.to.saturating_add(ADJACENT_MS),
+    }
 }
 
 fn day_of(ms: i64) -> Option<i32> {

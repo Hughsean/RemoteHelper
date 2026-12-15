@@ -1,16 +1,18 @@
 use crate::driver::error::{DriverError, DriverResult};
 use std::ffi::CString;
 use std::mem;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr;
-use winapi::ctypes::c_void as WinCVoid;
-use winapi::um::fileapi::{CreateFileA, OPEN_EXISTING};
-use winapi::um::handleapi::{CloseHandle, INVALID_HANDLE_VALUE};
-use winapi::um::ioapiset::DeviceIoControl;
-use winapi::um::winnt::{
-    FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, GENERIC_READ, GENERIC_WRITE,
+use windows_sys::Win32::{
+    Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, GENERIC_READ, GENERIC_WRITE, GetLastError,
+        INVALID_HANDLE_VALUE,
+    },
+    Storage::FileSystem::{
+        CreateFileA, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    },
+    System::IO::DeviceIoControl,
 };
-
-use tracing;
 
 /// IOCTL codes for PawnIO driver communication
 /// These are based on the original LibreHardwareMonitor C# implementation
@@ -119,25 +121,25 @@ pub struct PhysicalMemoryRequest {
     pub size: u32,
 }
 
-/// IOCTL interface for communicating with PawnIO driver.
-///
-/// Each instance holds an independent Windows `HANDLE` obtained via `CreateFile`.
-/// The underlying `HANDLE` is safe to use from multiple threads because:
-/// - `CreateFile` with `FILE_SHARE_READ | FILE_SHARE_WRITE` creates a handle
-///   that can be concurrently accessed
-/// - The PawnIO kernel driver processes IOCTL requests synchronously and
-///   each `DeviceIoControl` call is atomic with respect to the handle
-/// - Overlapped I/O is not used, so there is no shared `OVERLAPPED` state
-///
-/// Handle-based wrapper for communicating with the PawnIO kernel driver via IOCTL.
+/// An independently opened, synchronous handle to the PawnIO driver.
 pub struct IoctlInterface {
-    device_handle: winapi::um::winnt::HANDLE,
+    device_handle: OwnedHandle,
     device_name: String,
 }
 
-// SAFETY: HANDLE from CreateFile is thread-safe for concurrent DeviceIoControl calls.
-unsafe impl Send for IoctlInterface {}
-unsafe impl Sync for IoctlInterface {}
+fn ioctl_error(code: u32, error: u32) -> DriverError {
+    match error {
+        ERROR_INVALID_FUNCTION => DriverError::NotSupported(format!(
+            "DeviceIoControl not supported (code: 0x{code:X}): error {error}"
+        )),
+        ERROR_ACCESS_DENIED => DriverError::PermissionDenied(format!(
+            "DeviceIoControl permission denied (code: 0x{code:X}): error {error}"
+        )),
+        _ => DriverError::IoctlError(format!(
+            "DeviceIoControl failed (code: 0x{code:X}): error {error}"
+        )),
+    }
+}
 
 impl IoctlInterface {
     /// 尝试克隆 IOCTL 接口，创建一个新的设备句柄。
@@ -166,10 +168,10 @@ impl IoctlInterface {
 
         let device_handle = unsafe {
             CreateFileA(
-                device_name_cstr.as_ptr(),
+                device_name_cstr.as_ptr().cast(),
                 GENERIC_READ | GENERIC_WRITE,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
-                ptr::null_mut(),
+                ptr::null(),
                 OPEN_EXISTING,
                 FILE_ATTRIBUTE_NORMAL,
                 ptr::null_mut(),
@@ -177,7 +179,7 @@ impl IoctlInterface {
         };
 
         if device_handle == INVALID_HANDLE_VALUE {
-            let error_code = unsafe { winapi::um::errhandlingapi::GetLastError() };
+            let error_code = unsafe { GetLastError() };
             return Err(DriverError::IoctlError(format!(
                 "Failed to open device {}: error {}",
                 device_name, error_code
@@ -185,7 +187,8 @@ impl IoctlInterface {
         }
 
         Ok(Self {
-            device_handle,
+            // SAFETY: CreateFileA returned a valid handle and transfers ownership to us.
+            device_handle: unsafe { OwnedHandle::from_raw_handle(device_handle) },
             device_name: device_name.to_string(),
         })
     }
@@ -296,9 +299,9 @@ impl IoctlInterface {
 
         let result = unsafe {
             DeviceIoControl(
-                self.device_handle,
+                self.device_handle.as_raw_handle(),
                 ioctl_codes::IOCTL_PIO_LOAD_BINARY,
-                binary_data.as_ptr() as *mut WinCVoid,
+                binary_data.as_ptr().cast(),
                 binary_data.len() as u32,
                 ptr::null_mut(),
                 0,
@@ -308,24 +311,8 @@ impl IoctlInterface {
         };
 
         if result == 0 {
-            let error_code = unsafe { winapi::um::errhandlingapi::GetLastError() };
-            return Err(match error_code {
-                1 => DriverError::NotSupported(format!(
-                    "DeviceIoControl not supported (code: 0x{:X}): error {}",
-                    ioctl_codes::IOCTL_PIO_LOAD_BINARY,
-                    error_code
-                )),
-                5 => DriverError::PermissionDenied(format!(
-                    "DeviceIoControl permission denied (code: 0x{:X}): error {}",
-                    ioctl_codes::IOCTL_PIO_LOAD_BINARY,
-                    error_code
-                )),
-                _ => DriverError::IoctlError(format!(
-                    "DeviceIoControl failed (code: 0x{:X}): error {}",
-                    ioctl_codes::IOCTL_PIO_LOAD_BINARY,
-                    error_code
-                )),
-            });
+            let error_code = unsafe { GetLastError() };
+            return Err(ioctl_error(ioctl_codes::IOCTL_PIO_LOAD_BINARY, error_code));
         }
 
         Ok(())
@@ -414,11 +401,11 @@ impl IoctlInterface {
 
         let result = unsafe {
             DeviceIoControl(
-                self.device_handle,
+                self.device_handle.as_raw_handle(),
                 ioctl_codes::IOCTL_READ_PHYSICAL_MEMORY,
-                &request as *const _ as *mut WinCVoid,
+                ptr::from_ref(&request).cast(),
                 mem::size_of::<PhysicalMemoryRequest>() as u32,
-                output_buffer.as_mut_ptr() as *mut WinCVoid,
+                output_buffer.as_mut_ptr().cast(),
                 output_buffer.len() as u32,
                 &mut bytes_returned,
                 ptr::null_mut(),
@@ -426,7 +413,7 @@ impl IoctlInterface {
         };
 
         if result == 0 {
-            let error_code = unsafe { winapi::um::errhandlingapi::GetLastError() };
+            let error_code = unsafe { GetLastError() };
             return Err(DriverError::IoctlError(format!(
                 "Read physical memory failed: error {}",
                 error_code
@@ -452,11 +439,11 @@ impl IoctlInterface {
 
         let result = unsafe {
             DeviceIoControl(
-                self.device_handle,
+                self.device_handle.as_raw_handle(),
                 ioctl_code,
-                input as *const _ as *mut WinCVoid,
+                ptr::from_ref(input).cast(),
                 mem::size_of::<TInput>() as u32,
-                &mut output as *mut _ as *mut WinCVoid,
+                ptr::from_mut(&mut output).cast(),
                 mem::size_of::<TOutput>() as u32,
                 &mut bytes_returned,
                 ptr::null_mut(),
@@ -464,21 +451,8 @@ impl IoctlInterface {
         };
 
         if result == 0 {
-            let error_code = unsafe { winapi::um::errhandlingapi::GetLastError() };
-            return Err(match error_code {
-                1 => DriverError::NotSupported(format!(
-                    "DeviceIoControl not supported (code: 0x{:X}): error {}",
-                    ioctl_code, error_code
-                )),
-                5 => DriverError::PermissionDenied(format!(
-                    "DeviceIoControl permission denied (code: 0x{:X}): error {}",
-                    ioctl_code, error_code
-                )),
-                _ => DriverError::IoctlError(format!(
-                    "DeviceIoControl failed (code: 0x{:X}): error {}",
-                    ioctl_code, error_code
-                )),
-            });
+            let error_code = unsafe { GetLastError() };
+            return Err(ioctl_error(ioctl_code, error_code));
         }
 
         Ok(output)
@@ -497,9 +471,9 @@ impl IoctlInterface {
 
         let result = unsafe {
             DeviceIoControl(
-                self.device_handle,
+                self.device_handle.as_raw_handle(),
                 ioctl_code,
-                input as *const _ as *mut WinCVoid,
+                ptr::from_ref(input).cast(),
                 mem::size_of::<TInput>() as u32,
                 ptr::null_mut(),
                 0,
@@ -509,21 +483,8 @@ impl IoctlInterface {
         };
 
         if result == 0 {
-            let error_code = unsafe { winapi::um::errhandlingapi::GetLastError() };
-            return Err(match error_code {
-                1 => DriverError::NotSupported(format!(
-                    "DeviceIoControl not supported (code: 0x{:X}): error {}",
-                    ioctl_code, error_code
-                )),
-                5 => DriverError::PermissionDenied(format!(
-                    "DeviceIoControl permission denied (code: 0x{:X}): error {}",
-                    ioctl_code, error_code
-                )),
-                _ => DriverError::IoctlError(format!(
-                    "DeviceIoControl failed (code: 0x{:X}): error {}",
-                    ioctl_code, error_code
-                )),
-            });
+            let error_code = unsafe { GetLastError() };
+            return Err(ioctl_error(ioctl_code, error_code));
         }
 
         Ok(())
@@ -539,11 +500,11 @@ impl IoctlInterface {
         let mut bytes_returned = 0;
         let result = unsafe {
             DeviceIoControl(
-                self.device_handle,
+                self.device_handle.as_raw_handle(),
                 ioctl_code,
-                input.as_ptr() as *mut WinCVoid,
+                input.as_ptr().cast(),
                 input.len() as u32,
-                output.as_mut_ptr() as *mut WinCVoid,
+                output.as_mut_ptr().cast(),
                 output.len() as u32,
                 &mut bytes_returned,
                 ptr::null_mut(),
@@ -551,37 +512,13 @@ impl IoctlInterface {
         };
 
         if result == 0 {
-            let error = unsafe { winapi::um::errhandlingapi::GetLastError() };
-            let msg = match error {
-                1 => DriverError::NotSupported(format!(
-                    "DeviceIoControl not supported (code: 0x{:X}): error {}",
-                    ioctl_code, error
-                )),
-                5 => DriverError::PermissionDenied(format!(
-                    "DeviceIoControl permission denied (code: 0x{:X}): error {}",
-                    ioctl_code, error
-                )),
-                _ => DriverError::IoctlError(format!(
-                    "DeviceIoControl failed (code: 0x{:X}): error {}",
-                    ioctl_code, error
-                )),
-            };
+            let error = unsafe { GetLastError() };
+            let msg = ioctl_error(ioctl_code, error);
             tracing::warn!("{}", msg);
             return Err(msg);
         }
 
         Ok(bytes_returned as usize)
-    }
-}
-
-impl Drop for IoctlInterface {
-    fn drop(&mut self) {
-        if self.device_handle != INVALID_HANDLE_VALUE {
-            unsafe {
-                CloseHandle(self.device_handle);
-            }
-            tracing::info!("Closed device: {}", self.device_name);
-        }
     }
 }
 

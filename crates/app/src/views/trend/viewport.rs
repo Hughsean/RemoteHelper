@@ -4,7 +4,11 @@
 //! 缩放以指针下的时刻为不动点，窗口宽度在缓动期间按倍率等速变化（几何插值），
 //! 滚轮用 167 ms，跳转或切换范围用 250 ms，拖拽直接更新显示窗口。
 
-use std::time::{Duration, Instant};
+use gpui_kit::SharedString;
+use std::{
+    rc::Rc,
+    time::{Duration, Instant},
+};
 use time::{OffsetDateTime, UtcOffset, format_description::FormatItem, macros::format_description};
 
 /// 滚轮缩放与平移的缓动时长。
@@ -106,6 +110,7 @@ impl Viewport {
     }
 
     /// 记录范围随采样变长；跟随最新时窗口一起前移。
+    #[cfg(test)]
     pub(super) fn extend(&mut self, first: f64, clock: f64) {
         self.extend_history(first, clock, clock);
     }
@@ -264,7 +269,7 @@ fn ease(t: f64) -> f64 {
 }
 
 /// 落在步长整数倍上的刻度时刻。
-pub(super) fn tick_times(start: f64, end: f64, width: f32) -> Vec<f64> {
+fn tick_times(start: f64, end: f64, width: f32) -> impl Iterator<Item = f64> + Clone {
     let target = (f64::from(width) / 96.).clamp(2., 12.);
     let minimum = (end - start) / target;
     let step = TICK_STEPS
@@ -273,21 +278,54 @@ pub(super) fn tick_times(start: f64, end: f64, width: f32) -> Vec<f64> {
         .unwrap_or_else(|| (minimum / DAY_MS).ceil() * DAY_MS);
     // 参考窗口中点选刻度基准；每个刻度标签仍按其自身时刻换算时区。
     let offset = f64::from(local_offset(start + (end - start) / 2.).whole_seconds()) * 1000.;
-    let mut at = ((start + offset) / step).ceil() * step - offset;
-    let mut times = Vec::new();
-    while at < end && times.len() < 16 {
-        times.push(at);
-        at += step;
-    }
-    times
+    let first = ((start + offset) / step).ceil() * step - offset;
+    (0..16)
+        .map(move |i| first + f64::from(i) * step)
+        .take_while(move |&at| at < end)
 }
 
-/// 时间刻度标签：窗口不到十分钟时带秒。
-pub(super) fn tick_label(at: f64, span: f64) -> String {
-    if span >= DAY_MS {
-        date_time(at, false)
-    } else {
-        clock(at, span < 600_000.)
+/// 平移时仅改变刻度位置，复用标签。每秒重新检查一次各刻度对应的系统时区。
+#[derive(Default)]
+pub(super) struct TickLabels {
+    labels: Rc<[(f64, SharedString)]>,
+    last_refresh: Option<Instant>,
+    with_date: bool,
+    with_seconds: bool,
+}
+
+impl TickLabels {
+    pub(super) fn for_window(
+        &mut self,
+        start: f64,
+        end: f64,
+        width: f32,
+        now: Instant,
+    ) -> Rc<[(f64, SharedString)]> {
+        let times = tick_times(start, end, width);
+        let with_date = end - start >= DAY_MS;
+        let with_seconds = end - start < 600_000.;
+        if self.with_date != with_date
+            || self.with_seconds != with_seconds
+            || self
+                .last_refresh
+                .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(1))
+            || !times.clone().eq(self.labels.iter().map(|(at, _)| *at))
+        {
+            self.labels = times
+                .map(|at| {
+                    let text = if with_date {
+                        date_time(at, false)
+                    } else {
+                        clock(at, with_seconds)
+                    };
+                    (at, text.into())
+                })
+                .collect();
+            self.with_date = with_date;
+            self.with_seconds = with_seconds;
+            self.last_refresh = Some(now);
+        }
+        self.labels.clone()
     }
 }
 
@@ -444,7 +482,7 @@ mod tests {
 
     #[test]
     fn ticks_land_on_step_multiples() {
-        let times = tick_times(1_234., 61_234., 700.);
+        let times: Vec<_> = tick_times(1_234., 61_234., 700.).collect();
         assert!(!times.is_empty());
         let step = times[1] - times[0];
         for at in &times {
@@ -452,6 +490,26 @@ mod tests {
             assert!(((at + offset) / step).fract().abs() < 1e-9);
         }
         assert!(times.iter().all(|at| *at >= 1_234. && *at < 61_234.));
+    }
+
+    #[test]
+    fn tick_labels_follow_positions_and_refresh_on_format_or_time_changes() {
+        use std::{
+            rc::Rc,
+            time::{Duration, Instant},
+        };
+        let now = Instant::now();
+        let mut cache = super::TickLabels::default();
+        let first = cache.for_window(1234., 601_233., 700., now);
+        let shifted = cache.for_window(1235., 601_234., 700., now);
+        assert!(Rc::ptr_eq(&first, &shifted));
+        let minutes = cache.for_window(1235., 601_235., 700., now);
+        assert_eq!(first[0].1.split(':').count(), 3);
+        assert_eq!(minutes[0].1.split(':').count(), 2);
+        let later = cache.for_window(301_235., 901_235., 700., now);
+        assert_ne!(later[0].0, minutes[0].0);
+        let refreshed = cache.for_window(301_235., 901_235., 700., now + Duration::from_secs(1));
+        assert!(!Rc::ptr_eq(&later, &refreshed));
     }
 
     #[test]

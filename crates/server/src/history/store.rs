@@ -10,6 +10,7 @@ use ::history::{
     GapReason, Id, MAX_BLOCK_POINTS, Marker, MarkerKind, PUBLISH_BOUNDARY_LEN, Packet,
     PublishBoundary, Session, decode_packet, packet_len,
 };
+use common::storage::{atomic_write, sync_dir};
 use time::{Date, Duration as Days, Month};
 
 use super::{Loss, RecorderOptions, RetentionSnapshot, Sample, clock};
@@ -65,23 +66,38 @@ pub(crate) struct HistorySnapshot {
     pub disk_bytes: u64,
     pub latest: Option<(Id, u64)>,
     pub latest_wall_ms: Option<i64>,
+    /// 尚未封存的样本和缺口所覆盖的半开时间范围。
+    pub tail_range: Option<(i64, i64)>,
     pub storage: StorageState,
     pub retention: RetentionSnapshot,
 }
 
 impl HistorySnapshot {
+    fn set_latest(&mut self, activity: Option<&Activity>) {
+        // 单独的停录标记和已经淘汰的样本都不能作为最新采样点。
+        let sample = activity.map(|item| &item.sample).filter(|sample| {
+            sample.frame.period_ms != 0
+                && sample_day(sample).is_some_and(|day| self.days.contains_key(&day))
+        });
+        self.latest = sample.map(|s| (s.session.session_id, s.frame.sample_seq));
+        self.latest_wall_ms = sample.map(|s| s.frame.time_ms);
+    }
+
     /// 同时按实际缺口区间和样本所属 UTC 日匹配。
     pub fn days_intersecting(&self, from: i64, to: i64) -> impl Iterator<Item = &DaySnapshot> {
+        let overlaps = move |(start, end): (i64, i64)| from < end && start < to;
         self.days.values().filter(move |day| {
             from < to
-                && (day
-                    .blocks
-                    .iter()
-                    .any(|block| from < block.to_ms && block.from_ms < to)
-                    || day
-                        .gaps
+                && ((day.data_range.is_some_and(overlaps)
+                    && day
+                        .blocks
                         .iter()
-                        .any(|gap| from < gap.to_ms && gap.from_ms < to))
+                        .any(|block| overlaps((block.from_ms, block.to_ms))))
+                    || (day.gap_range.is_some_and(overlaps)
+                        && day
+                            .gaps
+                            .iter()
+                            .any(|gap| overlaps((gap.from_ms, gap.to_ms)))))
         })
     }
 }
@@ -154,6 +170,7 @@ impl ReadState {
                 disk_bytes: 0,
                 latest: None,
                 latest_wall_ms: None,
+                tail_range: None,
                 storage: StorageState::Starting,
                 retention: RetentionSnapshot::default(),
             }),
@@ -164,6 +181,14 @@ impl ReadState {
 
     pub fn snapshot(&self) -> Arc<HistorySnapshot> {
         self.snapshot.clone()
+    }
+
+    fn reset_tail(&mut self, header: Option<&DayHeader>) {
+        self.tail = Tail::empty();
+        if let Some(header) = header {
+            self.tail.append(&header.encode(), [HEADER]);
+        }
+        Arc::make_mut(&mut self.snapshot).tail_range = None;
     }
 
     pub fn set_storage(&mut self, state: StorageState) {
@@ -320,11 +345,11 @@ impl Ranges {
                 self.0.remove(&a);
             }
         }
-        if let Some((&a, &b)) = self.0.range(seq..).next() {
-            if a == seq.saturating_add(1) {
-                to = b;
-                self.0.remove(&a);
-            }
+        if let Some((&a, &b)) = self.0.range(seq..).next()
+            && a == seq.saturating_add(1)
+        {
+            to = b;
+            self.0.remove(&a);
         }
         self.0.insert(from, to);
     }
@@ -372,10 +397,9 @@ impl Day {
             Packet::Marker(Marker::Session(session)) => {
                 self.session_offsets.insert(offset, *session);
                 if let Some((_, old)) = self.sessions.insert(session.session_id, (offset, *session))
+                    && old.boot_id != session.boot_id
                 {
-                    if old.boot_id != session.boot_id {
-                        return Err(invalid("conflicting session definitions"));
-                    }
+                    return Err(invalid("conflicting session definitions"));
                 }
             }
             Packet::Marker(Marker::Event(event)) => {
@@ -493,7 +517,7 @@ enum PendingRecord {
     Frame {
         frame: Frame,
         session: Session,
-        catalog: Catalog,
+        catalog: Arc<Catalog>,
         segment: u64,
     },
     Event {
@@ -521,6 +545,7 @@ pub(super) struct Store {
     _lock: File,
     store_id: Id,
     new_store: bool,
+    catalog: Arc<Catalog>,
     days: BTreeMap<i32, Day>,
     bad_days: BTreeMap<i32, QueryError>,
     bad_wals: BTreeSet<i32>,
@@ -561,6 +586,7 @@ impl Store {
             _lock: lock,
             store_id,
             new_store,
+            catalog: Arc::new(Catalog::standard(1)),
             days: BTreeMap::new(),
             bad_days: BTreeMap::new(),
             bad_wals: BTreeSet::new(),
@@ -609,7 +635,7 @@ impl Store {
         store.disk_bytes = store.space_used()?;
         {
             let mut read = store.read.write().unwrap();
-            read.tail = Tail::empty();
+            read.reset_tail(None);
             store.install_snapshot(&mut read);
         }
         Ok(store)
@@ -639,14 +665,13 @@ impl Store {
         }
         let mut read = read.write().unwrap();
         read.day_boundaries = boundaries;
-        read.tail = Tail::empty();
+        read.reset_tail(None);
         let snap = Arc::make_mut(&mut read.snapshot);
         snap.store_id = Some(id);
         snap.days = Arc::new(days);
         snap.unavailable_days = Arc::new(unavailable);
         snap.disk_bytes = directory_bytes(dir).unwrap_or(0);
-        snap.latest_wall_ms = latest.as_ref().map(|a| a.sample.frame.time_ms);
-        snap.latest = latest.map(|a| (a.sample.session.session_id, a.sample.frame.sample_seq));
+        snap.set_latest(latest.as_ref());
     }
 
     pub fn store_id(&self) -> Id {
@@ -668,12 +693,11 @@ impl Store {
         limit != 0 && self.disk_bytes.saturating_add(1024 * 1024) >= limit
     }
 
-    pub fn day_snapshots(&self) -> Vec<DaySnapshot> {
+    pub fn day_snapshots(&self) -> impl Iterator<Item = &DaySnapshot> {
         self.days
             .iter()
             .filter(|(day, _)| !self.bad_wals.contains(day))
-            .map(|(_, d)| d.snapshot.clone())
-            .collect()
+            .map(|(_, d)| &d.snapshot)
     }
 
     pub fn hide_day(&mut self, day: i32, day_id: Id) -> bool {
@@ -745,11 +769,6 @@ impl Store {
         let snap = Arc::make_mut(&mut read.snapshot);
         snap.store_id = Some(self.store_id);
         snap.disk_bytes = self.disk_bytes;
-        snap.latest = self
-            .latest
-            .as_ref()
-            .map(|a| (a.sample.session.session_id, a.sample.frame.sample_seq));
-        snap.latest_wall_ms = self.latest.as_ref().map(|a| a.sample.frame.time_ms);
         snap.days = Arc::new(
             self.days
                 .iter()
@@ -757,6 +776,7 @@ impl Store {
                 .map(|(&d, m)| (d, m.snapshot.clone()))
                 .collect(),
         );
+        snap.set_latest(self.latest.as_ref());
         snap.unavailable_days = Arc::new(self.bad_days.clone());
         read.day_boundaries = self
             .days
@@ -947,12 +967,16 @@ impl Store {
                     let session_ref =
                         ensure_published_session(session, &mut sessions, &mut pos, &mut staged)?;
                     if let Some(old) = catalogs.get(&catalog.version) {
-                        if old != catalog {
+                        if old != catalog.as_ref() {
                             return Err(invalid("conflicting catalog version"));
                         }
                     } else {
-                        catalogs.insert(catalog.version, catalog.clone());
-                        stage(&mut staged, &mut pos, Packet::Catalog(catalog.clone()))?;
+                        catalogs.insert(catalog.version, catalog.as_ref().clone());
+                        stage(
+                            &mut staged,
+                            &mut pos,
+                            Packet::Catalog(catalog.as_ref().clone()),
+                        )?;
                     }
                     let mut frames = Vec::new();
                     while let Some(PendingRecord::Frame {
@@ -1030,8 +1054,7 @@ impl Store {
         }
         self.disk_bytes = self.disk_bytes.saturating_add(pos - previous);
         if let Some(read) = &mut read {
-            read.tail = Tail::empty();
-            read.tail.append(&header.encode(), [HEADER]);
+            read.reset_tail(Some(&header));
             self.install_snapshot(read);
         }
         drop(read);
@@ -1115,9 +1138,7 @@ impl Store {
             .as_ref()
             .is_some_and(|wal| wal.header.utc_day != day)
         {
-            self.seal(options.compression_level)?;
-            self.wal = None;
-            self.read.write().unwrap().tail = Tail::empty();
+            self.close_day(options.compression_level)?;
         }
         // 为这批 WAL 的追加和后续发布预留空间，
         // 避免达到容量上限后无法封存。
@@ -1192,7 +1213,7 @@ impl Store {
         batch.push(PendingRecord::Frame {
             frame: sample.frame.clone(),
             session: sample.session,
-            catalog: Catalog::standard(1),
+            catalog: self.catalog.clone(),
             segment,
         });
         self.append(batch)?;
@@ -1201,11 +1222,13 @@ impl Store {
             segment,
             state: None,
         });
-        let mut read = self.read.write().unwrap();
-        let snapshot = Arc::make_mut(&mut read.snapshot);
-        snapshot.latest = Some((sample.session.session_id, sample.frame.sample_seq));
-        snapshot.latest_wall_ms = Some(sample.frame.time_ms);
-        snapshot.disk_bytes = self.disk_bytes;
+        Ok(())
+    }
+
+    fn close_day(&mut self, compression: i32) -> io::Result<()> {
+        self.seal(compression)?;
+        self.wal = None;
+        self.read.write().unwrap().reset_tail(None);
         Ok(())
     }
 
@@ -1224,7 +1247,7 @@ impl Store {
                 latest.segment,
             )])?;
             self.latest.as_mut().unwrap().state = Some(MarkerKind::Disabled);
-            self.seal(compression)?;
+            self.close_day(compression)?;
         }
         Ok(())
     }
@@ -1246,7 +1269,7 @@ impl Store {
             segment: self.segment,
             state: Some(MarkerKind::Disabled),
         });
-        self.seal(compression)
+        self.close_day(compression)
     }
 
     pub fn flush_losses(
@@ -1333,7 +1356,11 @@ impl Store {
                 } => {
                     ensure_wal_session(s, &mut session, &mut offset, &mut staged)?;
                     if catalog_version != Some(catalog.version) {
-                        stage(&mut staged, &mut offset, Packet::Catalog(catalog.clone()))?;
+                        stage(
+                            &mut staged,
+                            &mut offset,
+                            Packet::Catalog(catalog.as_ref().clone()),
+                        )?;
                         catalog_version = Some(catalog.version);
                     }
                     let packet = Packet::Frame(frame.clone());
@@ -1370,9 +1397,28 @@ impl Store {
         wal.active_session = session;
         wal.active_catalog = catalog_version;
         wal.started.get_or_insert_with(Instant::now);
-        wal.records.extend(records);
+        // 尾部内容和摘要要一起对读者可见，尤其是第一次封存前。
         let mut read = self.read.write().unwrap();
         read.tail.append(&bytes, ends);
+        let snapshot = Arc::make_mut(&mut read.snapshot);
+        snapshot.disk_bytes = self.disk_bytes;
+        for record in &records {
+            match record {
+                PendingRecord::Frame { frame, session, .. } => {
+                    union(
+                        &mut snapshot.tail_range,
+                        frame.time_ms,
+                        frame.time_ms.saturating_add(1),
+                    );
+                    snapshot.latest = Some((session.session_id, frame.sample_seq));
+                    snapshot.latest_wall_ms = Some(frame.time_ms);
+                }
+                PendingRecord::Gap(gap) => union(&mut snapshot.tail_range, gap.from_ms, gap.to_ms),
+                PendingRecord::Event { .. } => {}
+            }
+        }
+        drop(read);
+        wal.records.extend(records);
         Ok(())
     }
 
@@ -1417,8 +1463,7 @@ impl Store {
         self.replace_wal(&header)?;
         let file = open_wal(&path)?;
         let mut read = self.read.write().unwrap();
-        read.tail = Tail::empty();
-        read.tail.append(&header.encode(), [HEADER]);
+        read.reset_tail(Some(&header));
         self.install_snapshot(&mut read);
         drop(read);
         self.wal = Some(Wal {
@@ -1514,6 +1559,7 @@ fn read_wal(dir: &Path, header: DayHeader, day: &Day, initial_segment: u64) -> i
     }
     let mut offset = HEADER;
     let mut context = FileContext::new(FileKind::Wal);
+    let mut catalog = None;
     let mut records = Vec::new();
     let mut points = 0;
     let mut segment = initial_segment;
@@ -1566,14 +1612,12 @@ fn read_wal(dir: &Path, header: DayHeader, day: &Day, initial_segment: u64) -> i
                         last_seq.insert(session.session_id, frame.sample_seq);
                     }
                 }
-                let catalog = context
-                    .current_catalog()
-                    .ok_or_else(|| invalid("missing WAL catalog"))?
-                    .clone();
                 records.push(PendingRecord::Frame {
                     frame,
                     session: *session,
-                    catalog,
+                    catalog: catalog
+                        .clone()
+                        .ok_or_else(|| invalid("missing WAL catalog"))?,
                     segment,
                 });
                 points += 1;
@@ -1585,7 +1629,8 @@ fn read_wal(dir: &Path, header: DayHeader, day: &Day, initial_segment: u64) -> i
                     records.push(PendingRecord::Gap(gap));
                 }
             }
-            Packet::Catalog(_) | Packet::Marker(Marker::Session(_)) => {}
+            Packet::Catalog(next) => catalog = Some(Arc::new(next)),
+            Packet::Marker(Marker::Session(_)) => {}
             _ => return Err(invalid("unexpected WAL packet type")),
         }
     }
@@ -1856,59 +1901,6 @@ fn directory_bytes(dir: &Path) -> io::Result<u64> {
         };
         Ok(sum.saturating_add(next))
     })
-}
-
-/// 在同一目录中创建临时文件并替换；Windows 使用直写替换，
-/// Unix 在替换后同步目录。
-pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let dir = path
-        .parent()
-        .ok_or_else(|| invalid("atomic replacement requires parent"))?;
-    let tmp = dir.join(format!(".history-{:032x}.tmp", rand::random::<u128>()));
-    let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-    let result = file.write_all(bytes).and_then(|_| file.sync_all());
-    drop(file);
-    let result = result
-        .and_then(|()| replace_file(&tmp, path))
-        .and_then(|()| sync_dir(dir));
-    if result.is_err() {
-        let _ = fs::remove_file(tmp);
-    }
-    result
-}
-
-#[cfg(not(windows))]
-fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
-    fs::rename(from, to)
-}
-
-#[cfg(windows)]
-fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
-    }
-    const REPLACE_EXISTING: u32 = 1;
-    const WRITE_THROUGH: u32 = 8;
-    let from: Vec<_> = from.as_os_str().encode_wide().chain([0]).collect();
-    let to: Vec<_> = to.as_os_str().encode_wide().chain([0]).collect();
-    if from[..from.len() - 1].contains(&0) || to[..to.len() - 1].contains(&0) {
-        return Err(invalid("invalid history path"));
-    }
-    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), REPLACE_EXISTING | WRITE_THROUGH) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
-}
-#[cfg(not(unix))]
-fn sync_dir(_: &Path) -> io::Result<()> {
-    Ok(())
 }
 
 #[cfg(test)]
@@ -2182,6 +2174,32 @@ mod tests {
     }
 
     #[test]
+    fn disabling_recording_releases_the_sealed_day_for_retention() {
+        use super::super::Retention;
+
+        let dir = Temp::new();
+        let (mut store, state) = dir.open();
+        let mut retention = Retention::open(&dir.0, store.store_id(), true).unwrap();
+        store.record(&sample(1, 1000), &[], &options()).unwrap();
+        store.stop_recording(3).unwrap();
+        assert_eq!(store.active_day(), None);
+        assert_eq!(state.read().unwrap().snapshot().latest_wall_ms, Some(1000));
+        let disabled = RecorderOptions {
+            enabled: false,
+            retention_days: 1,
+            ..options()
+        };
+        retention.maintain(&mut store, &disabled, None).unwrap();
+        let read = state.read().unwrap();
+        let snapshot = read.snapshot();
+        assert!(!dir.0.join("1970-01-01.rhh").exists());
+        assert!(snapshot.days.is_empty());
+        assert_eq!(snapshot.latest, None);
+        assert_eq!(snapshot.latest_wall_ms, None);
+        assert!(read.tail_page(None, PAGE_LIMIT).unwrap().bytes.is_empty());
+    }
+
+    #[test]
     fn recording_recovers_after_storage_becomes_writable() {
         use super::super::{Inbox, Pending, RecorderHandle, Worker};
         use std::sync::{Condvar, Mutex};
@@ -2208,8 +2226,10 @@ mod tests {
         fs::remove_file(target).unwrap();
         writer.open();
         writer.record(sample(3, 3000));
+        assert_eq!(handle.snapshot().tail_range, Some((1000, 3001)));
         writer.store.as_mut().unwrap().seal(3).unwrap();
         let snapshot = handle.snapshot();
+        assert_eq!(snapshot.tail_range, None);
         assert_eq!(snapshot.storage, StorageState::Recording);
         assert_eq!(snapshot.latest, Some(([42; 16], 3)));
         assert_eq!(snapshot.days[&0].gap_range, Some((1000, 3000)));

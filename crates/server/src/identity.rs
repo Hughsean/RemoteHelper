@@ -1,6 +1,6 @@
-//! 服务端部署身份。不存在或校验失败时，调用方必须禁用历史协议，不能自动生成。
+//! 服务端签名身份。仅通过 --init-server-identity 显式创建。
 use anyhow::{Context, Result, ensure};
-use common::server_auth::{HISTORY_VERSION, ServerProof, fingerprint, sha256_bytes};
+use common::server_auth::{ServerProof, fingerprint, sha256_bytes};
 use ed25519_dalek::SigningKey;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -37,20 +37,8 @@ impl ServerIdentity {
         fingerprint(self.key.verifying_key().as_bytes())
     }
 
-    pub fn proof(
-        &self,
-        client: &[u8; 32],
-        server: &[u8; 32],
-        offered: &[u16],
-    ) -> Result<(ServerProof, [u8; 32])> {
-        ServerProof::sign(
-            &self.key,
-            self.instance_id,
-            client,
-            server,
-            offered,
-            HISTORY_VERSION,
-        )
+    pub fn proof(&self, client: &[u8; 32], server: &[u8; 32]) -> (ServerProof, [u8; 32]) {
+        ServerProof::sign(&self.key, self.instance_id, client, server)
     }
 }
 

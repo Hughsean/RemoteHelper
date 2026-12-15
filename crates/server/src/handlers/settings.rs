@@ -1,8 +1,9 @@
 use super::history::{error, summary};
 use crate::config::{AppConfig, CONFIG_PATH, HistoryConfig, read_config};
-use crate::history::{ClockAckError, RecorderHandle, RecorderOptions, atomic_write};
+use crate::history::{ClockAckError, RecorderHandle, RecorderOptions};
 use crate::state::AppState;
 use common::history_api::*;
+use common::storage::atomic_write;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
@@ -62,7 +63,7 @@ pub(super) async fn handle(
         .any(|key| key == client_key)
         && state
             .config
-            .web_panel
+            .server
             .authorized_keys
             .iter()
             .any(|key| key == client_key);
@@ -369,6 +370,6 @@ mod tests {
         assert_eq!(config.history.revision, 1);
         assert_eq!(config.history.dir, Path::new("history"));
         assert_eq!(config.history.compression_level, 3);
-        assert_eq!(config.web_panel.local_port, 9999);
+        assert_eq!(config.server.local_port, 9999);
     }
 }

@@ -13,6 +13,9 @@ gpui_kit::assets::icon_assets!(
         Monitor,
         RefreshCw,
         Plus,
+        ArrowRightLeft,
+        Boxes,
+        Archive,
         ChevronDown
     ]
 );
@@ -53,6 +56,15 @@ mod tests {
             IconName::Monitor,
             IconName::RefreshCw,
             IconName::Plus,
+            IconName::ArrowRightLeft,
+            IconName::Boxes,
+            IconName::Archive,
+            IconName::ArrowLeft,
+            IconName::FolderOpen,
+            IconName::Settings,
+            IconName::HardDrive,
+            IconName::Palette,
+            IconName::Info,
             IconName::ChevronDown,
             IconName::Check,
         ] {

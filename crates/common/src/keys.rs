@@ -1,87 +1,40 @@
 //! Ed25519 密钥文件的加密存储与解密。
 //!
-//! 使用 PBKDF2-HMAC-SHA256（10 万次迭代）从密码派生 AES-256-GCM 密钥，
-//! 对 Ed25519 私钥进行加密后以 `KeyFile` 格式持久化。
+//! 使用 Argon2id 从口令派生 AES-256-GCM 密钥，并将公钥作为附加认证数据。
 
 use aes_gcm::{
-    Aes256Gcm, Nonce,
-    aead::{Aead, KeyInit as AesKeyInit},
+    Aes256Gcm, Key, Nonce,
+    aead::{Aead, KeyInit, Payload},
 };
+use argon2::{Algorithm, Argon2, Params, Version};
 use base64::prelude::*;
 use ed25519_dalek::SigningKey;
-use hmac::digest::KeyInit as HmacKeyInit;
-use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
 
-pub const PBKDF2_SHA256_ITERATIONS: u32 = 100_000;
+pub const KEY_FILE_NAME: &str = "remotehelper-key.json";
 
-pub fn pbkdf2_hmac_sha256(
-    password: &[u8],
-    salt: &[u8],
-    iterations: u32,
-    out: &mut [u8],
-) -> Result<(), String> {
-    if iterations == 0 {
-        return Err("PBKDF2 iterations must be greater than 0".to_string());
-    }
-
-    let mut block_index: u32 = 1;
-    let mut written = 0usize;
-
-    while written < out.len() {
-        let mut mac = <Hmac<Sha256> as HmacKeyInit>::new_from_slice(password)
-            .map_err(|e| format!("HMAC init failed: {}", e))?;
-        mac.update(salt);
-        mac.update(&block_index.to_be_bytes());
-
-        let mut u = mac.finalize().into_bytes();
-        let mut t = [0u8; 32];
-        t.copy_from_slice(&u);
-
-        for _ in 1..iterations {
-            let mut iter_mac = <Hmac<Sha256> as HmacKeyInit>::new_from_slice(password)
-                .map_err(|e| format!("HMAC init failed: {}", e))?;
-            iter_mac.update(&u);
-            u = iter_mac.finalize().into_bytes();
-
-            for (ti, ui) in t.iter_mut().zip(u.iter()) {
-                *ti ^= *ui;
-            }
-        }
-
-        let remaining = out.len() - written;
-        let take = remaining.min(t.len());
-        out[written..written + take].copy_from_slice(&t[..take]);
-
-        written += take;
-        block_index = block_index
-            .checked_add(1)
-            .ok_or_else(|| "PBKDF2 block index overflow".to_string())?;
-    }
-
-    Ok(())
-}
-
-pub fn derive_passphrase_key(passphrase: &str, salt: &[u8]) -> Result<[u8; 32], String> {
-    let mut key = [0u8; 32];
-    pbkdf2_hmac_sha256(
-        passphrase.as_bytes(),
-        salt,
-        PBKDF2_SHA256_ITERATIONS,
-        &mut key,
-    )?;
-    Ok(key)
+#[derive(Serialize, Deserialize)]
+enum KeyFormat {
+    #[serde(rename = "argon2id-v1")]
+    Argon2idV1,
 }
 
 fn build_cipher_from_passphrase(passphrase: &str, salt: &[u8]) -> Result<Aes256Gcm, String> {
-    let key = derive_passphrase_key(passphrase, salt)
-        .map_err(|e| format!("Key derivation failed: {}", e))?;
-    Ok(Aes256Gcm::new(&key.into()))
+    if passphrase.trim().is_empty() {
+        return Err("Passphrase cannot be empty".into());
+    }
+    // argon2id-v1 固定使用 v19、19 MiB、2 轮、1 路和 32 字节输出。
+    let params = Params::new(19 * 1024, 2, 1, Some(32)).expect("valid argon2id-v1 parameters");
+    let mut key = Key::<Aes256Gcm>::default();
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_into(passphrase.as_bytes(), salt, &mut key[..])
+        .map_err(|e| format!("Key derivation failed: {e}"))?;
+    Ok(Aes256Gcm::new(&key))
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct KeyFile {
+    format: KeyFormat,
     pub pub_key: String,
     pub enc_priv_key: String,
     pub salt: String,
@@ -95,14 +48,20 @@ pub fn encrypt_private_key(signing_key: &SigningKey, passphrase: &str) -> Result
 
     let nonce_bytes: [u8; 12] = rand::random();
     let nonce = Nonce::from(nonce_bytes);
-    let priv_key_bytes = signing_key.to_bytes();
-
+    let pub_key = BASE64_STANDARD.encode(signing_key.verifying_key().to_bytes());
     let ciphertext = cipher
-        .encrypt(&nonce, priv_key_bytes.as_ref())
-        .map_err(|e| format!("Encryption failed: {}", e))?;
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: signing_key.as_bytes(),
+                aad: pub_key.as_bytes(),
+            },
+        )
+        .map_err(|e| format!("Encryption failed: {e}"))?;
 
     Ok(KeyFile {
-        pub_key: BASE64_STANDARD.encode(signing_key.verifying_key().to_bytes()),
+        format: KeyFormat::Argon2idV1,
+        pub_key,
         enc_priv_key: BASE64_STANDARD.encode(ciphertext),
         salt: BASE64_STANDARD.encode(salt),
         nonce: BASE64_STANDARD.encode(nonce_bytes),
@@ -111,7 +70,6 @@ pub fn encrypt_private_key(signing_key: &SigningKey, passphrase: &str) -> Result
 
 /// 从加密的密钥文件和密码解密私钥
 pub fn decrypt_private_key(key_file: &KeyFile, passphrase: &str) -> Result<SigningKey, String> {
-    // 解码 base64
     let salt = BASE64_STANDARD
         .decode(&key_file.salt)
         .map_err(|e| format!("Invalid salt format: {}", e))?;
@@ -126,18 +84,52 @@ pub fn decrypt_private_key(key_file: &KeyFile, passphrase: &str) -> Result<Signi
         .decode(&key_file.enc_priv_key)
         .map_err(|e| format!("Invalid encrypted private key format: {}", e))?;
 
-    // 从密码派生密钥并构造 cipher
     let cipher = build_cipher_from_passphrase(passphrase, &salt)?;
     let nonce = Nonce::from(nonce_bytes);
 
     let plaintext = cipher
-        .decrypt(&nonce, enc_priv_key.as_ref())
-        .map_err(|_| "Decryption failed. Wrong password?".to_string())?;
+        .decrypt(
+            &nonce,
+            Payload {
+                msg: &enc_priv_key,
+                aad: key_file.pub_key.as_bytes(),
+            },
+        )
+        .map_err(|_| "Incorrect passphrase or damaged key file".to_string())?;
 
-    // 构造 SigningKey
-    let priv_key_bytes: [u8; 32] = plaintext
-        .try_into()
-        .map_err(|_| "Invalid private key length".to_string())?;
+    SigningKey::try_from(plaintext.as_slice()).map_err(|_| "Invalid private key length".into())
+}
 
-    Ok(SigningKey::from_bytes(&priv_key_bytes))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_file_round_trip_and_authentication() {
+        let key = SigningKey::from_bytes(&[42; 32]);
+        let password = " 测试 passphrase ";
+        let file = encrypt_private_key(&key, password).unwrap();
+        let mut json = serde_json::to_value(&file).unwrap();
+        assert_eq!(json["format"], "argon2id-v1");
+        let mut saved: KeyFile = serde_json::from_value(json.clone()).unwrap();
+        let decrypted = decrypt_private_key(&saved, password).unwrap();
+        assert_eq!(decrypted.as_bytes(), key.as_bytes());
+        assert_eq!(
+            saved.pub_key,
+            BASE64_STANDARD.encode(key.verifying_key().to_bytes())
+        );
+
+        assert!(decrypt_private_key(&saved, "wrong password").is_err());
+        saved.pub_key = BASE64_STANDARD.encode([0u8; 32]);
+        assert!(decrypt_private_key(&saved, password).is_err());
+
+        json.as_object_mut().unwrap().remove("format");
+        assert!(serde_json::from_value::<KeyFile>(json).is_err());
+    }
+
+    #[test]
+    fn rejects_blank_passphrase() {
+        let key = SigningKey::from_bytes(&[42; 32]);
+        assert!(encrypt_private_key(&key, "  ").is_err());
+    }
 }

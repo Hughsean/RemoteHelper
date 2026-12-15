@@ -222,9 +222,12 @@ impl TrendPlot {
                 .whitespace_nowrap()
                 .child(text)
         };
+        let offline = self
+            .stored
+            .as_ref()
+            .is_some_and(|stored| matches!(stored.status, client::history::SyncStatus::Offline));
         let status = if following {
             let refreshing = self.interval_ms.is_some();
-            let offline = self.stored.as_ref().is_some_and(|stored| matches!(&stored.status, client::history::SyncStatus::Failed { reason, .. } if reason == "离线查看"));
             let state_color = if refreshing && !offline && has_data {
                 theme.success
             } else {
@@ -245,18 +248,23 @@ impl TrendPlot {
                 })
                 .into_any_element()
         } else {
+            let label = if offline {
+                "回到最新缓存"
+            } else {
+                "回到实时"
+            };
             Button::new("trend-live")
                 .small()
                 .ghost()
                 .size(px(26.))
                 .rounded_full()
-                .accessibility_label("回到实时")
+                .accessibility_label(label)
                 .child(
                     Icon::from(IconName::ArrowRight)
                         .size(px(15.))
                         .text_color(theme.primary),
                 )
-                .tooltip("回到实时")
+                .tooltip(label)
                 .on_click(cx.listener(Self::resume_live))
                 .into_any_element()
         };

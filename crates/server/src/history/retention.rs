@@ -1,8 +1,5 @@
-use super::{
-    RecorderOptions, Sample,
-    clock::Clock,
-    store::{Store, atomic_write},
-};
+use super::{RecorderOptions, Sample, clock::Clock, store::Store};
+use common::storage::atomic_write;
 use history::Id;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -311,7 +308,7 @@ impl Retention {
             && self.ledger.pending_age_cutoff.is_none()
         {
             let cutoff = today.saturating_sub(options.retention_days as i32 - 1);
-            let candidates = store.day_snapshots().into_iter().filter(|day| {
+            let candidates = store.day_snapshots().filter(|day| {
                 day.utc_day < cutoff
                     && Some(day.utc_day) != active
                     && Some(day.utc_day) != pending_day
@@ -380,9 +377,12 @@ impl Retention {
         }
         if options.retention_bytes != 0 {
             let target = options.retention_bytes.saturating_sub(HEADROOM);
-            let mut candidates = store.day_snapshots();
-            candidates.sort_by_key(|day| day.utc_day);
             let mut used = store.space_used()?;
+            if used <= target {
+                return Ok(());
+            }
+            // 日索引按 UTC 日期有序。只有接近容量上限时才需要复制待清理列表。
+            let candidates = store.day_snapshots().cloned().collect::<Vec<_>>();
             for day in candidates {
                 if used <= target {
                     break;
@@ -558,9 +558,10 @@ impl Retention {
                 .all(|item| item.reason != DeleteReason::Age)
             && let Some(cutoff) = self.ledger.pending_age_cutoff
         {
-            let cutoff = store
-                .active_day()
-                .map_or(cutoff, |active| active.min(cutoff));
+            let cutoff = [store.active_day(), pending_day]
+                .into_iter()
+                .flatten()
+                .fold(cutoff, i32::min);
             let mut next = self.ledger.clone();
             next.pending_age_cutoff = None;
             next.age_cutoff_day = Some(next.age_cutoff_day.map_or(cutoff, |old| old.max(cutoff)));
@@ -709,6 +710,21 @@ mod tests {
                 .clock_pause
                 .is_none()
         );
+    }
+
+    #[test]
+    fn completing_age_cleanup_excludes_the_day_about_to_be_written() {
+        use crate::history::store::ReadState;
+        use std::sync::{Arc, RwLock};
+        let dir = TestDir::open();
+        let read = Arc::new(RwLock::new(ReadState::new(dir.0.clone())));
+        let mut store = Store::open(dir.0.clone(), read).unwrap();
+        let mut retention = Retention::open(&dir.0, store.store_id(), true).unwrap();
+        retention.ledger.pending_age_cutoff = Some(20);
+        retention
+            .finish_pending(&mut store, true, Some(15))
+            .unwrap();
+        assert_eq!(retention.publish_state().age_cutoff_day, Some(15));
     }
 
     #[test]

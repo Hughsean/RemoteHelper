@@ -66,17 +66,7 @@ fn open_settings(runtime: Handle, cx: &mut App) {
         .and_then(|main| main.0.upgrade())
     else {
         // 没有主窗口时重开一个，随后再切到设置页。
-        match crate::bootstrap::open_main_window(runtime, cx) {
-            Ok(window) => {
-                let view = cx
-                    .try_global::<MainView>()
-                    .and_then(|main| main.0.upgrade());
-                if let Some(view) = view {
-                    reveal_settings(window, view, cx);
-                }
-            }
-            Err(error) => tracing::error!(%error, "无法重新打开 RemoteHelper 窗口"),
-        }
+        crate::bootstrap::open_main_window(runtime, true, cx);
         return;
     };
     let Some(window) = cx.active_window().or_else(|| cx.windows().last().copied()) else {

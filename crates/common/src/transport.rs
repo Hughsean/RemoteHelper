@@ -36,9 +36,16 @@ pub async fn send_frame(
     crypto: &mut CryptoSession,
     payload: &impl Serialize,
 ) -> Result<()> {
-    let plain_bytes = serde_json::to_vec(payload)?;
-    let ciphertext = crypto.encrypt(&plain_bytes)?;
+    send_encoded_frame(writer, crypto, &serde_json::to_vec(payload)?).await
+}
 
+/// 服务端在发送前已序列化并核对帧大小，可直接复用这段 JSON。
+pub async fn send_encoded_frame(
+    writer: &mut (impl AsyncWrite + Unpin),
+    crypto: &mut CryptoSession,
+    payload: &[u8],
+) -> Result<()> {
+    let ciphertext = crypto.encrypt(payload)?;
     writer.write_u32(ciphertext.len() as u32).await?;
     writer.write_all(&ciphertext).await?;
     Ok(())

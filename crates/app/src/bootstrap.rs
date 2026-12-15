@@ -18,10 +18,7 @@ pub(crate) fn run(runtime: Handle) {
             cx.activate(true);
             return;
         }
-        match open_main_window(reopen_runtime.clone(), cx) {
-            Ok(_) => cx.activate(true),
-            Err(error) => tracing::error!(%error, "无法重新打开 RemoteHelper 窗口"),
-        }
+        open_main_window(reopen_runtime.clone(), false, cx);
     });
     application.run(move |cx| {
         gpui_kit::init(cx);
@@ -32,28 +29,27 @@ pub(crate) fn run(runtime: Handle) {
         // 开发用：只渲染趋势图并截图，不登录。
         #[cfg(debug_assertions)]
         if std::env::var_os("REMOTEHELPER_PREVIEW").is_some() {
-            match crate::preview::open(cx) {
-                Ok(()) => {}
-                Err(error) => {
-                    tracing::error!(%error, "无法打开预览窗口");
-                    cx.quit();
-                }
-            }
+            crate::preview::open(cx);
             return;
         }
-        match open_main_window(runtime.clone(), cx) {
-            Ok(_) => cx.activate(true),
-            Err(error) => {
-                tracing::error!(%error, "无法打开 RemoteHelper 窗口");
-                cx.quit();
-            }
-        }
+        open_main_window(runtime, false, cx);
     });
 }
 
-/// 打开主窗口。启动、Dock 图标重开和应用菜单共用，界面状态由 [`RemoteHelper`] 自己还原。
-pub(crate) fn open_main_window(runtime: Handle, cx: &mut App) -> gpui_kit::Result<AnyWindowHandle> {
-    let (window, _) = gpui_kit::open_window(
+/// GPUI Kit 1.0 异步开窗。合并启动、Dock 和菜单在窗口就绪前发出的请求。
+struct OpeningWindow {
+    settings: bool,
+}
+
+impl Global for OpeningWindow {}
+
+pub(crate) fn open_main_window(runtime: Handle, settings: bool, cx: &mut App) {
+    if cx.has_global::<OpeningWindow>() {
+        cx.global_mut::<OpeningWindow>().settings |= settings;
+        return;
+    }
+    cx.set_global(OpeningWindow { settings });
+    let opening = gpui_kit::open_window(
         WindowOptions {
             titlebar: Some(TitlebarOptions {
                 title: Some("RemoteHelper".into()),
@@ -69,10 +65,32 @@ pub(crate) fn open_main_window(runtime: Handle, cx: &mut App) -> gpui_kit::Resul
             ..Default::default()
         },
         cx,
-        |window, cx| {
+        move |window, cx| {
             theme::bind_window(window, cx);
-            cx.new(|cx| RemoteHelper::new(runtime.clone(), window, cx))
+            cx.new(|cx| RemoteHelper::new(runtime, window, cx))
         },
-    )?;
-    Ok(window)
+    );
+    cx.spawn(async move |cx| {
+        let result = opening.await;
+        cx.update(|cx| {
+            let settings = cx.remove_global::<OpeningWindow>().settings;
+            match result {
+                Ok((handle, view)) => {
+                    cx.activate(true);
+                    if settings
+                        && let Err(error) = handle.update(cx, |_, window, cx| {
+                            view.update(cx, |view, cx| view.open_settings(window, cx))
+                        })
+                    {
+                        tracing::warn!(%error, "无法打开设置页");
+                    }
+                }
+                Err(error) => {
+                    tracing::error!(%error, "无法打开 RemoteHelper 窗口");
+                    cx.quit();
+                }
+            }
+        });
+    })
+    .detach();
 }

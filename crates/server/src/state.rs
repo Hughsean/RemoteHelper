@@ -1,5 +1,6 @@
 use crate::config::{AppConfig, ServiceConfig};
 use crate::history::RecorderHandle;
+use crate::identity::ServerIdentity;
 use crate::monitor::Monitor;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -7,58 +8,26 @@ use std::sync::atomic::AtomicUsize;
 use tokio::process::Child;
 use tokio::sync::{Mutex, RwLock};
 
-/// 服务进程信息（系统模式）
-///
-/// 目前项目以系统服务模式管理进程，持有 `tokio::process::Child`。使用结构体而不是枚举
-/// 便于记录元数据（例如启动时间）并提供统一的操作方法。
-pub struct ServiceProcess {
-    pub child: Child,
-}
-
-impl ServiceProcess {
-    pub fn new(child: Child) -> Self {
-        Self { child }
-    }
-
-    pub fn pid(&self) -> Option<u32> {
-        self.child.id()
-    }
-
-    pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
-        self.child.try_wait()
-    }
-
-    pub async fn kill(&mut self) -> anyhow::Result<()> {
-        self.child
-            .kill()
-            .await
-            .map_err(|e| anyhow::anyhow!("kill failed: {}", e))
-    }
-
-    pub fn start_kill(&mut self) -> std::io::Result<()> {
-        self.child.start_kill()
-    }
-
-    pub async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
-        self.child.wait().await
-    }
-}
-
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<AppConfig>,
     pub dynamic_services: Arc<RwLock<Vec<ServiceConfig>>>,
     pub monitor: Monitor,
     pub history: Option<RecorderHandle>,
-    pub identity: Option<Arc<crate::identity::ServerIdentity>>,
+    pub identity: Arc<ServerIdentity>,
     pub(crate) history_settings: Arc<Mutex<crate::handlers::settings::RuntimeSettings>>,
-    pub service_processes: Arc<RwLock<HashMap<usize, ServiceProcess>>>,
-    pub web_tunnel_process: Arc<Mutex<Option<Child>>>,
+    pub service_processes: Arc<RwLock<HashMap<usize, Child>>>,
+    pub tunnel_process: Arc<Mutex<Option<Child>>>,
     pub active_connections: Arc<AtomicUsize>,
 }
 
 impl AppState {
-    pub fn new(config: AppConfig, history: Option<RecorderHandle>, config_bytes: &[u8]) -> Self {
+    pub fn new(
+        config: AppConfig,
+        identity: ServerIdentity,
+        history: Option<RecorderHandle>,
+        config_bytes: &[u8],
+    ) -> Self {
         Self {
             history_settings: Arc::new(Mutex::new(
                 crate::handlers::settings::RuntimeSettings::new(
@@ -68,11 +37,11 @@ impl AppState {
             )),
             monitor: Monitor::new(&config.history),
             history,
-            identity: None,
+            identity: Arc::new(identity),
             config: Arc::new(config),
             dynamic_services: Arc::new(RwLock::new(Vec::new())),
             service_processes: Arc::new(RwLock::new(HashMap::new())),
-            web_tunnel_process: Arc::new(Mutex::new(None)),
+            tunnel_process: Arc::new(Mutex::new(None)),
             active_connections: Arc::new(AtomicUsize::new(0)),
         }
     }

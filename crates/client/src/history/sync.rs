@@ -6,7 +6,7 @@ use common::{
         DayEntry, DirectoryCursor, HISTORY_FRAME_LIMIT, HistoryRequest, HistoryResponse,
         PacketPage, TailCursor,
     },
-    server_auth::{HISTORY_VERSION, ServerIdentity},
+    server_auth::ServerIdentity,
 };
 use ed25519_dalek::SigningKey;
 use tokio::{
@@ -20,13 +20,11 @@ use crate::EncryptedConnection;
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_RESTARTS: usize = 4;
 const DIRECTORY_PAGE: usize = 128;
-const ADJACENT_MS: i64 = 60_000;
 
 /// 生命周期绑定到单个登录目标。主机切换时取消运行任务并丢弃此对象。
 pub struct HistorySync {
     address: String,
-    fingerprint: String,
-    instance_id: Option<Id>,
+    identity: ServerIdentity,
     signing_key: SigningKey,
     public_key: String,
     policy: CachePolicy,
@@ -46,22 +44,22 @@ struct Link {
 }
 
 impl HistorySync {
-    /// 使用当前已持久固定的指纹建立独立同步连接，不接触实时连接。
-    pub fn new(
+    /// 独立同步连接必须与主会话的指纹、服务端实例一致。
+    pub fn from_verified(
         address: String,
-        fingerprint: String,
+        identity: &ServerIdentity,
         signing_key: SigningKey,
         public_key: String,
         policy: CachePolicy,
     ) -> HistoryResult<Self> {
         let address =
             crate::server_pins::canonical_address(&address).map_err(HistoryError::Connection)?;
-        crate::server_pins::validate_fingerprint(&fingerprint).map_err(HistoryError::Connection)?;
+        crate::server_pins::validate_fingerprint(&identity.fingerprint)
+            .map_err(HistoryError::Connection)?;
         policy.validate()?;
         Ok(Self {
             address,
-            fingerprint,
-            instance_id: None,
+            identity: identity.clone(),
             signing_key,
             public_key,
             policy,
@@ -70,27 +68,6 @@ impl HistorySync {
             settings: Arc::new(tokio::sync::Mutex::new(None)),
             updates: watch::channel(0).0,
         })
-    }
-
-    pub fn from_verified(
-        address: String,
-        identity: &ServerIdentity,
-        signing_key: SigningKey,
-        public_key: String,
-        policy: CachePolicy,
-    ) -> HistoryResult<Self> {
-        if identity.history_version != HISTORY_VERSION {
-            return Err(HistoryError::Protocol("未支持的历史协商版本"));
-        }
-        let mut sync = Self::new(
-            address,
-            identity.fingerprint.clone(),
-            signing_key,
-            public_key,
-            policy,
-        )?;
-        sync.instance_id = Some(identity.instance_id);
-        Ok(sync)
     }
 
     pub fn active_cache(&self) -> Option<HistoryCache> {
@@ -102,6 +79,16 @@ impl HistorySync {
 
     pub async fn synchronize(&self, range: TimeRange) -> HistoryResult<HistoryQuery> {
         self.refresh(Some(range)).await?.query(range).await
+    }
+
+    /// 续传的最小单位是 UTC 日；相邻的阶梯可能来自前一天或后一天。
+    pub fn visible_days(range: TimeRange) -> TimeRange {
+        let range = with_neighbors(range);
+        let last = range.to.saturating_sub(1);
+        TimeRange {
+            from: range.from.saturating_sub(range.from.rem_euclid(DAY_MS)),
+            to: last.saturating_add(DAY_MS - last.rem_euclid(DAY_MS)),
+        }
     }
 
     /// 使用最新摘要同步尾部及发布数据，先处理可见范围，再按需预取。
@@ -160,28 +147,6 @@ impl HistorySync {
         Ok(())
     }
 
-    /// 调用方拥有这个 future；取消、关闭可见区间通道或更换主机即停止网络同步。
-    pub async fn run(&self, mut visible: watch::Receiver<Option<TimeRange>>) {
-        let mut delay = Duration::ZERO;
-        loop {
-            let range = *visible.borrow_and_update();
-            let refresh = async {
-                sleep(delay).await;
-                self.refresh(range).await
-            };
-            tokio::select! {
-                changed = visible.changed() => {
-                    if changed.is_err() { return; }
-                    delay = Duration::from_millis(150);
-                }
-                result = refresh => {
-                    if let Err(error) = result { log::debug!("历史刷新失败：{error}"); }
-                    delay = self.policy.refresh_interval;
-                }
-            }
-        }
-    }
-
     /// 管理操作不自动重放；写入超时后应先重新读取设置或时钟状态。
     pub async fn request_settings(
         &self,
@@ -200,7 +165,7 @@ impl HistorySync {
         let current_pin = tokio::task::spawn_blocking(move || crate::load_server_pin(&address))
             .await?
             .map_err(HistoryError::Connection)?;
-        if current_pin.as_deref() != Some(&self.fingerprint) {
+        if current_pin.as_deref() != Some(&self.identity.fingerprint) {
             *slot = None;
             return Err(HistoryError::Connection("服务器固定指纹已改变".into()));
         }
@@ -252,7 +217,7 @@ impl HistorySync {
             IO_TIMEOUT,
             crate::connect_verified(
                 &self.address,
-                &self.fingerprint,
+                &self.identity.fingerprint,
                 &self.signing_key,
                 &self.public_key,
             ),
@@ -260,15 +225,7 @@ impl HistorySync {
         .await
         .map_err(|_| HistoryError::Connection("历史登录超时".into()))?
         .map_err(HistoryError::Connection)?;
-        let identity = conn
-            .server_identity()
-            .ok_or(HistoryError::Protocol("历史连接未协商身份"))?;
-        if identity.fingerprint != self.fingerprint
-            || identity.history_version != HISTORY_VERSION
-            || self
-                .instance_id
-                .is_some_and(|id| id != identity.instance_id)
-        {
+        if conn.server_identity() != &self.identity {
             return Err(HistoryError::Protocol("历史连接与主会话的身份不符"));
         }
         Ok(Link {
@@ -296,7 +253,7 @@ impl HistorySync {
         } else {
             let cache = HistoryCache::open_online(
                 self.address.clone(),
-                self.fingerprint.clone(),
+                self.identity.fingerprint.clone(),
                 store_id,
                 self.policy,
             )
@@ -314,33 +271,13 @@ impl HistorySync {
             from: now.saturating_sub(i64::from(self.policy.prefetch_days) * DAY_MS),
             to: now.saturating_add(1),
         });
-        let ranges = planned_ranges(visible, prefetch, prior_tail_days, tail_day);
-        let mut done = HashSet::new();
-        let mut limited = false;
-        for range in ranges {
-            let snapshot = pull_directory(&mut link, range).await?;
-            let mut days: Vec<_> = snapshot
-                .entries
-                .iter()
-                .filter_map(|entry| match entry {
-                    DirectoryEntry::Available(e) => Some(e.clone()),
-                    _ => None,
-                })
-                .collect();
-            cache.directory(snapshot).await?;
-            // 最近的日期先完成；不同 UTC 日的游标始终独立。
-            days.sort_by_key(|e| std::cmp::Reverse(e.day));
-            for day in days {
-                if done.insert((day.day, day.day_id, day.published_through)) {
-                    match pull_day(&mut link, &cache, day).await {
-                        Err(HistoryError::Limit("单个日文件超过内存缓存容量")) => {
-                            limited = true
-                        }
-                        result => result?,
-                    }
-                }
-            }
-        }
+        let ranges = planned_ranges(
+            visible.map(Self::visible_days),
+            prefetch,
+            prior_tail_days,
+            tail_day,
+        );
+        let limited = self.pull_days(&mut link, &cache, visible, ranges).await?;
         // 以已完成游标探测读视图是否仍有效，不重新打开就无法检测此轮中途封存。
         let probe = link.tail(Some(tail)).await?;
         let probed = validate_tail_cursor(&probe, Some(tail))?;
@@ -354,13 +291,84 @@ impl HistorySync {
             cache
                 .status(SyncStatus::Failed {
                     at_ms: now_ms(),
-                    reason: "部分日文件超过内存缓存容量，已保留可用前缀".into(),
+                    reason: "当前区间超过内存缓存容量，已优先保留最近的可见数据".into(),
                 })
                 .await?;
         } else {
             cache.status(SyncStatus::Synced { at_ms: now_ms() }).await?;
         }
         Ok(cache)
+    }
+
+    async fn pull_days(
+        &self,
+        link: &mut Link,
+        cache: &HistoryCache,
+        visible: Option<TimeRange>,
+        ranges: Vec<TimeRange>,
+    ) -> HistoryResult<bool> {
+        let mut done = HashSet::new();
+        let mut memory_left = self.policy.memory_bytes;
+        let mut disk_left = match self.policy.retention_bytes {
+            0 => u64::MAX,
+            limit => limit,
+        };
+        let mut limited = false;
+        let mut notify_visible = visible.is_some();
+        let adjacent = visible.map(Self::visible_days);
+        for range in ranges {
+            let snapshot = pull_directory(link, range).await?;
+            let mut days = Vec::new();
+            for entry in &snapshot.entries {
+                if let DirectoryEntry::Available(day) = entry
+                    && done.insert((day.day, day.day_id, day.published_through))
+                {
+                    // 原始视口优先于跨日邻点。时钟跳变的缺口可能登记在其他日文件中。
+                    let owner = day_range(day.day);
+                    let primary = visible.is_some_and(|v| owner.intersects(v));
+                    let required = adjacent.is_some_and(|v| {
+                        owner.intersects(v) || day.gap_range.is_some_and(|gap| gap.intersects(v))
+                    });
+                    days.push((required, primary, day.clone()));
+                }
+            }
+            cache.directory(snapshot).await?;
+            days.sort_unstable_by_key(|(required, primary, day)| {
+                std::cmp::Reverse((*required, *primary, day.day))
+            });
+            for (required, primary, day) in days {
+                let (after, durable) = cache.resume(day.clone()).await?;
+                // 命中缓存的可见日也占用额度，避免后续预取在本轮内将它驱逐。
+                let left = if durable {
+                    &mut disk_left
+                } else {
+                    &mut memory_left
+                };
+                // 首个可见日自身超过内存上限时，仍可下载其有效前缀。
+                if day.published_through > *left
+                    && (!primary || (!durable && *left < self.policy.memory_bytes))
+                {
+                    limited |= primary;
+                    *left = 0;
+                    continue;
+                }
+                *left = left.saturating_sub(day.published_through);
+                if after >= day.published_through {
+                    continue;
+                }
+                if !required && notify_visible {
+                    self.notify_update();
+                    notify_visible = false;
+                }
+                match pull_day(link, cache, day, after).await {
+                    Err(HistoryError::Limit("单个日文件超过内存缓存容量")) => {
+                        limited = true
+                    }
+                    result => result?,
+                }
+            }
+        }
+        Ok(limited)
     }
 }
 
@@ -416,35 +424,37 @@ impl Link {
     }
 }
 
+fn day_range(day: i32) -> TimeRange {
+    let from = i64::from(day) * DAY_MS;
+    TimeRange {
+        from,
+        to: from + DAY_MS,
+    }
+}
+
 fn planned_ranges(
     visible: Option<TimeRange>,
     prefetch: Option<TimeRange>,
     prior_days: Vec<i32>,
     tail_day: Option<i32>,
 ) -> Vec<TimeRange> {
-    let mut ranges: Vec<TimeRange> = Vec::new();
-    for range in visible
-        .map(|v| TimeRange {
-            from: v.from.saturating_sub(ADJACENT_MS),
-            to: v.to.saturating_add(ADJACENT_MS),
-        })
+    let mut ranges: Vec<_> = visible
         .into_iter()
-        .chain(prior_days.into_iter().chain(tail_day).map(|day| {
-            let from = i64::from(day) * DAY_MS;
-            TimeRange {
-                from,
-                to: from + DAY_MS,
-            }
-        }))
+        .chain(prior_days.into_iter().chain(tail_day).map(day_range))
         .chain(prefetch)
-    {
-        if !ranges
-            .iter()
-            .any(|old| old.from <= range.from && old.to >= range.to)
-        {
-            ranges.push(range);
+        .collect();
+    // 同日跟随时，可见区、上次尾部、本次尾部和预取通常只需一次目录请求。
+    ranges.sort_unstable_by_key(|r| r.from);
+    ranges.dedup_by(|next, previous| {
+        if next.from > previous.to {
+            return false;
         }
-    }
+        previous.to = previous.to.max(next.to);
+        true
+    });
+    ranges.sort_unstable_by_key(|r| {
+        std::cmp::Reverse((visible.is_some_and(|v| v.intersects(*r)), r.from))
+    });
     ranges
 }
 
@@ -492,19 +502,25 @@ async fn pull_tail(link: &mut Link) -> HistoryResult<(TailCursor, Vec<u8>, Optio
     loop {
         let page = link.tail(cursor).await?;
         let next = validate_tail_cursor(&page, cursor)?;
-        // 每一页单独检查包边界；不能靠下一页补齐一个被截断的包。
+        // 续传前检查包边界；最后一页交由 publish_tail 完整校验，常见的单页只解码一次。
         let (out, day) = tokio::task::spawn_blocking(move || -> HistoryResult<_> {
             let bytes = page_bytes(&page, cursor.map_or(0, |old| old.offset), next.through)?;
-            let mut payload = bytes.as_slice();
-            if cursor.is_none() && !payload.is_empty() {
-                ::history::DayHeader::decode(payload)?;
-                payload = &payload[HEADER as usize..];
+            if next.offset < next.through {
+                let mut payload = bytes.as_slice();
+                if cursor.is_none() {
+                    ::history::DayHeader::decode(payload)?;
+                    payload = &payload[HEADER as usize..];
+                }
+                while !payload.is_empty() {
+                    let (_, len) = ::history::decode_packet(payload)?;
+                    payload = &payload[len..];
+                }
             }
-            while !payload.is_empty() {
-                let (_, len) = ::history::decode_packet(payload)?;
-                payload = &payload[len..];
+            if cursor.is_none() {
+                buffer = bytes;
+            } else {
+                buffer.extend(bytes);
             }
-            buffer.extend(bytes);
             let day = if next.offset == next.through && !buffer.is_empty() {
                 Some(::history::DayHeader::decode(&buffer)?.utc_day)
             } else {
@@ -543,13 +559,12 @@ async fn pull_directory(link: &mut Link, range: TimeRange) -> HistoryResult<Dire
         if age_cutoff != page.age_cutoff_day {
             return Err(HistoryError::Protocol("保留边界在目录快照中改变"));
         }
-        if let Some(next) = page.next {
-            if page.entries.is_empty()
+        if let Some(next) = page.next
+            && (page.entries.is_empty()
                 || next.offset as usize != entries.len() + page.entries.len()
-                || cursor.is_some_and(|old| old.generation != next.generation)
-            {
-                return Err(HistoryError::Protocol("日目录游标不连续"));
-            }
+                || cursor.is_some_and(|old| old.generation != next.generation))
+        {
+            return Err(HistoryError::Protocol("日目录游标不连续"));
         }
         for entry in &page.entries {
             let (data, gap) = match entry {
@@ -580,9 +595,13 @@ async fn pull_directory(link: &mut Link, range: TimeRange) -> HistoryResult<Dire
     }
 }
 
-async fn pull_day(link: &mut Link, cache: &HistoryCache, day: DayEntry) -> HistoryResult<()> {
+async fn pull_day(
+    link: &mut Link,
+    cache: &HistoryCache,
+    day: DayEntry,
+    mut after: u64,
+) -> HistoryResult<()> {
     let through = day.published_through;
-    let mut after = cache.offset(day.clone()).await?;
     while after < through {
         let HistoryResponse::Blocks(page) = link
             .request(HistoryRequest::Blocks {
@@ -618,13 +637,14 @@ mod tests {
             TcpStream::connect(listener.local_addr().unwrap()),
             listener.accept()
         );
-        let mut conn =
-            EncryptedConnection::new(client.unwrap(), CryptoSession::new([6; 32], false));
-        conn.server_identity = Some(ServerIdentity {
-            fingerprint: "01".repeat(32),
-            instance_id: [9; 16],
-            history_version: HISTORY_VERSION,
-        });
+        let conn = EncryptedConnection {
+            stream: client.unwrap(),
+            crypto: CryptoSession::new([6; 32], false),
+            server_identity: ServerIdentity {
+                fingerprint: "01".repeat(32),
+                instance_id: [9; 16],
+            },
+        };
         (
             Link {
                 transport: Some((conn, vec![0; HISTORY_FRAME_LIMIT])),
@@ -695,16 +715,134 @@ mod tests {
     }
 
     #[test]
-    fn visible_has_precedence_and_previous_tail_day_is_refreshed_without_prefetch() {
-        let visible = (1000, 2000).into();
-        let ranges = planned_ranges(Some(visible), None, vec![2], Some(3));
+    fn visible_days_include_neighbors_and_respect_the_exclusive_end() {
         assert_eq!(
-            ranges,
-            vec![
-                (-59000, 62000).into(),
-                (2 * DAY_MS, 3 * DAY_MS).into(),
-                (3 * DAY_MS, 4 * DAY_MS).into()
-            ]
+            HistorySync::visible_days((ADJACENT_MS, DAY_MS - ADJACENT_MS).into()),
+            day_range(0)
         );
+        assert_eq!(
+            HistorySync::visible_days((ADJACENT_MS - 1, DAY_MS - ADJACENT_MS + 1).into()),
+            (-DAY_MS, 2 * DAY_MS).into()
+        );
+        assert_eq!(
+            HistorySync::visible_days((i64::MIN, i64::MAX).into()),
+            (i64::MIN, i64::MAX).into()
+        );
+    }
+
+    #[test]
+    fn overlapping_directories_merge_without_loading_the_gap_to_a_remote_tail() {
+        assert_eq!(
+            planned_ranges(Some(day_range(2)), None, vec![2, 7], Some(8)),
+            vec![day_range(2), (7 * DAY_MS, 9 * DAY_MS).into()]
+        );
+        let prefetch = (DAY_MS, 3 * DAY_MS + 1).into();
+        assert_eq!(
+            planned_ranges(Some(day_range(2)), Some(prefetch), vec![3], Some(3)),
+            vec![(DAY_MS, 4 * DAY_MS).into()]
+        );
+    }
+
+    #[tokio::test]
+    async fn visible_day_is_ready_before_prefetch_and_stays_cached_on_refresh() {
+        use common::{
+            history_api::DayPage,
+            transport::{FrameResult, recv_frame, send_frame},
+        };
+        let (mut link, mut server) = local_link().await;
+        let policy = CachePolicy {
+            enabled: false,
+            ..CachePolicy::default()
+        };
+        let sync = HistorySync::from_verified(
+            "localhost:1234".into(),
+            link.transport.as_ref().unwrap().0.server_identity(),
+            SigningKey::from_bytes(&[1; 32]),
+            String::new(),
+            policy,
+        )
+        .unwrap();
+        let cache = cache::test_cache(None, [1; 16], policy, true).unwrap();
+        let updates = sync.subscribe();
+        let range = (DAY_MS, 5 * DAY_MS).into();
+        let responder = tokio::spawn(async move {
+            let mut crypto = CryptoSession::new([6; 32], true);
+            let mut buffer = [0; 10240];
+            // 先取可见日 1，再取邻日 2 和预取日 4。第 3 日不能挤掉可见日。
+            for expected in [None, Some(1), Some(2), Some(4), None] {
+                let FrameResult::Message(Request::History(request)) =
+                    recv_frame(&mut server, &mut crypto, &mut buffer)
+                        .await
+                        .unwrap()
+                else {
+                    panic!("未收到历史请求");
+                };
+                let response = match request {
+                    HistoryRequest::Days {
+                        range: actual,
+                        cursor: None,
+                    } => {
+                        assert_eq!(expected, None);
+                        assert_eq!(actual, range);
+                        let entries = (1..=4)
+                            .map(|day| {
+                                DirectoryEntry::Available(DayEntry {
+                                    day,
+                                    day_id: [day as u8; 16],
+                                    published_through: if day == 3 {
+                                        policy.memory_bytes
+                                    } else {
+                                        HEADER
+                                    },
+                                    data_range: Some(day_range(day)),
+                                    gap_range: None,
+                                })
+                            })
+                            .collect();
+                        HistoryResponse::Days(DayPage {
+                            entries,
+                            next: None,
+                            age_cutoff_day: None,
+                        })
+                    }
+                    HistoryRequest::Blocks {
+                        day,
+                        day_id,
+                        after,
+                        through,
+                    } => {
+                        assert_eq!(expected, Some(day));
+                        assert_eq!(*updates.borrow(), u64::from(day == 4));
+                        assert_eq!((after, through), (0, HEADER));
+                        let head = ::history::DayHeader {
+                            utc_day: day,
+                            day_id,
+                        }
+                        .encode();
+                        HistoryResponse::Blocks(PacketPage {
+                            bytes: BASE64_STANDARD.encode(head),
+                            offset: after,
+                            next_offset: through,
+                            through,
+                            tail_cursor: None,
+                        })
+                    }
+                    _ => panic!("不应触发其他请求"),
+                };
+                send_frame(&mut server, &mut crypto, &Response::History(response))
+                    .await
+                    .unwrap();
+            }
+        });
+        let visible = (2 * DAY_MS - 10_000, 2 * DAY_MS).into();
+        for _ in 0..2 {
+            let limited = sync
+                .pull_days(&mut link, &cache, Some(visible), vec![range])
+                .await
+                .unwrap();
+            assert!(!limited);
+        }
+        responder.await.unwrap();
+        assert_eq!(*sync.subscribe().borrow(), 1);
     }
 }

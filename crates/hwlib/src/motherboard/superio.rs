@@ -56,10 +56,10 @@ pub fn diagnose(pm: &mut PawnModuleManager) -> Vec<String> {
             ));
 
             match pm.write_port_byte(idx, a) {
-                Ok(()) => out.push(format!("WritePortByte(idx=0x{:X}, {:#02X}) ok", idx, a)),
+                Ok(()) => out.push(format!("WritePortByte(idx=0x{:X}, 0x{:02X}) ok", idx, a)),
                 Err(e) => {
                     out.push(format!(
-                        "WritePortByte(idx=0x{:X}, {:#02X}) failed: {}",
+                        "WritePortByte(idx=0x{:X}, 0x{:02X}) failed: {}",
                         idx, a, e
                     ));
                     continue;
@@ -67,10 +67,10 @@ pub fn diagnose(pm: &mut PawnModuleManager) -> Vec<String> {
             }
 
             match pm.write_port_byte(idx, b) {
-                Ok(()) => out.push(format!("WritePortByte(idx=0x{:X}, {:#02X}) ok", idx, b)),
+                Ok(()) => out.push(format!("WritePortByte(idx=0x{:X}, 0x{:02X}) ok", idx, b)),
                 Err(e) => {
                     out.push(format!(
-                        "WritePortByte(idx=0x{:X}, {:#02X}) failed: {} (exit)",
+                        "WritePortByte(idx=0x{:X}, 0x{:02X}) failed: {} (exit)",
                         idx, b, e
                     ));
                     if let Err(e) = pm.write_port_byte(idx, 0xAA) {

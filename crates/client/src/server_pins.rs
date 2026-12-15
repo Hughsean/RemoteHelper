@@ -2,7 +2,7 @@
 use ed25519_dalek::SigningKey;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use crate::EncryptedConnection;
@@ -99,13 +99,13 @@ pub fn list_server_pins() -> Result<BTreeMap<String, String>> {
     let mut pins = BTreeMap::new();
     for entry in entries {
         let path = entry.map_err(|e| e.to_string())?.path();
-        if path.extension().is_some_and(|ext| ext == "json") {
-            if let Some(pin) = read_record(&path)? {
-                if path != pin_path(&dir, &pin.address) {
-                    return Err("Server pin filename mismatch".into());
-                }
-                pins.insert(pin.address, pin.fingerprint);
+        if path.extension().is_some_and(|ext| ext == "json")
+            && let Some(pin) = read_record(&path)?
+        {
+            if path != pin_path(&dir, &pin.address) {
+                return Err("Server pin filename mismatch".into());
             }
+            pins.insert(pin.address, pin.fingerprint);
         }
     }
     Ok(pins)
@@ -132,19 +132,7 @@ fn replace_pin(dir: &Path, address: &str, old: Option<&str>, new: &str) -> Resul
         fingerprint: new.into(),
     })
     .map_err(|e| e.to_string())?;
-    let temp = dir.join(format!(".pin-{:032x}.tmp", rand::random::<u128>()));
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&temp)
-        .map_err(|e| e.to_string())?;
-    let result = file.write_all(&bytes).and_then(|()| file.sync_all());
-    drop(file);
-    let result = result.and_then(|()| fs::rename(&temp, pin_path(dir, address)));
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result.map_err(|e| e.to_string())
+    common::storage::atomic_write(&pin_path(dir, address), &bytes).map_err(|e| e.to_string())
 }
 
 /// 用户核对首次探测结果（或部署方提供的指纹）后调用；不会覆盖其他服务器绑定。
@@ -190,8 +178,7 @@ async fn finish_binding(
     signing_key: &SigningKey,
     public_key: &str,
 ) -> Result<EncryptedConnection> {
-    let conn =
-        authenticate_exact(&address, Some(new), old.as_deref(), signing_key, public_key).await?;
+    let conn = authenticate_exact(&address, new, old.as_deref(), signing_key, public_key).await?;
     replace_pin(&pin_directory()?, &address, old.as_deref(), new)?;
     Ok(conn)
 }

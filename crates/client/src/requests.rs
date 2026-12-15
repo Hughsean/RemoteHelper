@@ -1,84 +1,134 @@
-//! 业务请求模块 —— 将底层的加密帧传输封装为类型安全的业务方法。
-//!
-//! 本模块是前端与服务器交互的唯一入口：
-//! - `send_request()`: 统一的请求-响应通道，内置自动重连
-//! - `query_path()`: 文件路径补全的便捷封装
-
-use crate::state::{CONNECTION, MOCK_MODE};
-use common::{PathItem, Request, Response};
-use std::sync::atomic::Ordering;
+//! 同一登录会话的实时请求串行发送，历史同步使用独立连接。
 use std::time::Duration;
 
-/// 向服务器发送请求并等待响应。
-///
-/// 在 Mock 模式下直接返回合成数据。
-/// 若连接断开则自动重建并重试一次（5 秒超时）。
-pub async fn send_request(req: Request) -> Result<Response, String> {
-    if matches!(req, Request::History(_)) {
-        return Err("History requests require a dedicated verified connection".into());
-    }
-    if MOCK_MODE.load(Ordering::Relaxed) {
-        return Ok(match req {
-            Request::GetStatus { .. } => Response::Status(crate::mock::generate_mock_system_info()),
-            Request::ListServices => Response::Services(vec![]),
-            Request::QueryPath { .. } => Response::PathSuggestions(vec![]),
-            _ => Response::Ok,
-        });
-    }
+use common::{PathItem, Request, Response};
+use tokio::time::timeout;
 
-    let mut guard = CONNECTION.lock().await;
+use crate::Client;
 
-    let mut conn = match guard.take() {
-        Some(conn) => conn,
-        None => crate::connection::connect_and_auth().await?,
-    };
-    let mut recv_buf = vec![0u8; 65536];
-
-    // 往返完成之前不归还连接：超时或调用方取消时，不能再读取上一请求的响应。
-    let attempt = tokio::time::timeout(Duration::from_secs(5), async {
-        conn.send(&req).await?;
-        conn.recv(&mut recv_buf).await
-    })
-    .await
-    .map_err(|_| "Request timed out".to_string())?;
-    match attempt {
-        Ok(response) => {
-            *guard = Some(conn);
-            Ok(response)
+impl Client {
+    pub async fn send_request(&self, req: Request) -> Result<Response, String> {
+        if matches!(req, Request::History(_)) {
+            return Err("History requests require a dedicated verified connection".into());
         }
-        Err(error) => {
-            // 写操作可能已经完成，不能因为响应丢失就重放它。
-            if !matches!(
-                req,
-                Request::GetStatus { .. } | Request::ListServices | Request::QueryPath { .. }
-            ) {
-                return Err(error);
-            }
-            log::warn!("Read request failed ({error}). Reconnecting...");
-            drop(conn);
-            let mut replacement = crate::connection::connect_and_auth().await?;
-            let response = tokio::time::timeout(Duration::from_secs(5), async {
-                replacement.send(&req).await?;
-                replacement.recv(&mut recv_buf).await
+        let Some(remote) = &self.remote else {
+            return Ok(match req {
+                Request::GetStatus { interval_ms } => Response::Status(
+                    crate::mock::generate_mock_system_info(interval_ms.unwrap_or(1_000) as u32),
+                ),
+                Request::ListServices => Response::Services(vec![]),
+                Request::QueryPath { .. } => Response::PathSuggestions(vec![]),
+                _ => Response::Ok,
+            });
+        };
+
+        let mut channel = remote.channel.lock().await;
+        let mut retry = false;
+        loop {
+            // 完成整个往返才归还连接。取消或超时会丢弃它，避免误读上次响应。
+            let mut conn = match channel.connection.take() {
+                Some(conn) => conn,
+                None => remote.reconnect().await?,
+            };
+            let result = timeout(Duration::from_secs(5), async {
+                conn.send(&req).await?;
+                conn.recv(&mut channel.buffer).await
             })
             .await
-            .map_err(|_| "Retry request timed out".to_string())??;
-            *guard = Some(replacement);
-            Ok(response)
+            .map_err(|_| {
+                if retry {
+                    "Retry request timed out"
+                } else {
+                    "Request timed out"
+                }
+            })?;
+            match result {
+                Ok(response) => {
+                    channel.connection = Some(conn);
+                    return Ok(response);
+                }
+                // 写操作可能已完成，响应丢失时只允许重试一次只读请求。
+                Err(error)
+                    if !retry
+                        && matches!(
+                            req,
+                            Request::GetStatus { .. }
+                                | Request::ListServices
+                                | Request::QueryPath { .. }
+                        ) =>
+                {
+                    tracing::warn!(%error, "读取请求失败，正在重新连接");
+                    retry = true;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    pub async fn query_path(&self, path: String) -> Result<Vec<PathItem>, String> {
+        match self.send_request(Request::QueryPath { path }).await? {
+            Response::PathSuggestions(items) => Ok(items),
+            Response::Error(e) => Err(e),
+            _ => Err("Unexpected response".to_string()),
         }
     }
 }
 
-/// 查询服务器上某个路径下的文件和目录列表。
-///
-/// 用于前端文件选择器的路径补全功能。
-pub async fn query_path(path: String) -> Result<Vec<PathItem>, String> {
-    let req = Request::QueryPath { path };
-    let resp = send_request(req).await?;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{EncryptedConnection, SigningKey};
+    use common::{
+        crypto::CryptoSession,
+        server_auth::ServerIdentity,
+        transport::{FrameResult, recv_frame},
+    };
+    use std::sync::Arc;
+    use tokio::net::{TcpListener, TcpStream};
 
-    match resp {
-        Response::PathSuggestions(items) => Ok(items),
-        Response::Error(e) => Err(e),
-        _ => Err("Unexpected response".to_string()),
+    #[tokio::test]
+    async fn cancelling_a_request_discards_the_connection_and_demo_is_independent() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stream, server) = tokio::join!(TcpStream::connect(address), listener.accept());
+        let (mut server, _) = server.unwrap();
+        let client = Client::new(
+            address.to_string(),
+            EncryptedConnection {
+                stream: stream.unwrap(),
+                crypto: CryptoSession::new([3; 32], false),
+                server_identity: ServerIdentity {
+                    fingerprint: "a".repeat(64),
+                    instance_id: [7; 16],
+                },
+            },
+            SigningKey::from_bytes(&[4; 32]),
+            "test-key".into(),
+        );
+        let remote = client.remote.as_ref().unwrap();
+        let weak = Arc::downgrade(remote);
+        let request = client.clone();
+        let task = tokio::spawn(async move { request.send_request(Request::ListServices).await });
+        // 已经发出请求，但服务端尚未应答。
+        let mut crypto = CryptoSession::new([3; 32], true);
+        let message = recv_frame::<Request>(&mut server, &mut crypto, &mut [0; 128])
+            .await
+            .unwrap();
+        assert!(matches!(
+            message,
+            FrameResult::Message(Request::ListServices)
+        ));
+        assert!(remote.channel.try_lock().is_err());
+        let demo = Client::mock();
+        assert!(demo.public_key().is_none());
+        assert!(demo.server_identity().is_none());
+        assert!(demo.history_sync(Default::default()).is_none());
+        assert!(demo.query_path("test".into()).await.unwrap().is_empty());
+
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(remote.channel.lock().await.connection.is_none());
+        drop(client);
+        assert!(weak.upgrade().is_none());
     }
 }

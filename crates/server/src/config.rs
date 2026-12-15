@@ -6,7 +6,7 @@ pub const CONFIG_PATH: &str = "config.toml";
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct AppConfig {
-    pub web_panel: WebPanelConfig,
+    pub server: ServerConfig,
     #[serde(default)]
     pub history: HistoryConfig,
     #[serde(default)]
@@ -92,15 +92,17 @@ impl HistoryConfig {
 }
 
 #[derive(Debug, Deserialize, Clone)]
-pub struct WebPanelConfig {
-    pub enabled: bool,
+pub struct ServerConfig {
     pub local_port: u16,
+    #[serde(default)]
+    pub authorized_keys: Vec<String>,
+    #[serde(default)]
+    pub frpc_enabled: bool,
+    #[serde(default = "default_frpc_exe_path")]
     pub frpc_exe_path: String,
     #[serde(default)]
     pub frpc_args: Vec<String>,
     #[serde(default)]
-    pub authorized_keys: Vec<String>,
-    #[serde(default = "default_startup_delay")]
     pub startup_delay_secs: u64,
     #[serde(default = "default_max_connections")]
     pub max_connections: usize,
@@ -108,14 +110,10 @@ pub struct WebPanelConfig {
     pub connection_timeout_secs: u64,
     #[serde(default)]
     pub health_check_url: Option<String>,
-    // #[serde(default = "default_cert_path")]
-    // pub cert_path: String,
-    // #[serde(default = "default_key_path")]
-    // pub key_path: String,
 }
 
-fn default_startup_delay() -> u64 {
-    0 // No delay by default
+fn default_frpc_exe_path() -> String {
+    "frpc.exe".into()
 }
 
 fn default_max_connections() -> usize {
@@ -126,26 +124,13 @@ fn default_connection_timeout() -> u64 {
     300 // 5 minutes
 }
 
-use std::fmt;
-
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
+#[derive(Debug, Default, Deserialize, Serialize, Clone, PartialEq)]
 #[serde(rename_all = "lowercase")]
-#[derive(Default)]
 pub enum AutoStart {
     #[default]
     None,
     OneShot,
     Continuous,
-}
-
-impl fmt::Display for AutoStart {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            AutoStart::None => write!(f, "None"),
-            AutoStart::OneShot => write!(f, "OneShot"),
-            AutoStart::Continuous => write!(f, "Continuous"),
-        }
-    }
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -157,7 +142,7 @@ pub struct ServiceConfig {
     #[serde(default)]
     pub auto_start: AutoStart,
     #[serde(default)]
-    pub allow_web_control: bool,
+    pub allow_control: bool,
 }
 
 impl AppConfig {

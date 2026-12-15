@@ -1,5 +1,6 @@
 use crate::notifications::Notices;
 use crate::ui::{field, nav_variant, panel, request_error};
+use client::Client;
 use common::{PathItem, Request, Response, ServiceAction, ServiceInfo};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{Disableable, StyledExt};
@@ -9,26 +10,64 @@ use gpui_kit::component::{
     dialog::DialogEntrance,
     h_flex,
     input::{Input, InputEvent, InputState},
+    scroll::Scrollbar,
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::*;
+use std::ops::Range;
 use std::time::Duration;
 use tokio::runtime::Handle;
 
 pub(crate) struct Services {
     runtime: Handle,
+    client: Client,
     notices: Notices,
     services: Option<Vec<ServiceInfo>>,
-    busy: bool,
+    scroll: UniformListScrollHandle,
+    pending: Option<tokio::task::AbortHandle>,
+}
+
+impl Drop for Services {
+    fn drop(&mut self) {
+        if let Some(task) = &self.pending {
+            task.abort();
+        }
+    }
+}
+
+// 表头和数据行共享列宽，窗口缩小时只收缩服务名。
+fn service_columns(
+    name: impl IntoElement,
+    status: impl IntoElement,
+    pid: impl IntoElement,
+    actions: impl IntoElement,
+) -> Div {
+    h_flex()
+        .w_full()
+        .px_4()
+        .gap_3()
+        .child(div().flex_1().min_w_0().child(name))
+        .child(div().w(px(104.)).flex_shrink_0().child(status))
+        .child(div().w(px(108.)).flex_shrink_0().child(pid))
+        .child(
+            h_flex()
+                .w(px(152.))
+                .flex_shrink_0()
+                .justify_end()
+                .child(actions),
+        )
 }
 
 impl Services {
-    pub(crate) fn new(runtime: Handle, notices: Notices) -> Self {
+    pub(crate) fn new(runtime: Handle, client: Client, notices: Notices) -> Self {
         Self {
             runtime,
+            client,
             notices,
             services: None,
-            busy: false,
+            scroll: UniformListScrollHandle::new(),
+            pending: None,
         }
     }
 
@@ -43,11 +82,9 @@ impl Services {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.busy {
+        if self.pending.is_some() {
             return false;
         }
-        self.busy = true;
-        cx.notify();
 
         let confirmation = match &request {
             Request::AddService { .. } => Some("已添加服务"),
@@ -58,14 +95,18 @@ impl Services {
             }),
             _ => None,
         };
-        let task = self.runtime.spawn(update_services(request));
+        let task = self
+            .runtime
+            .spawn(update_services(self.client.clone(), request));
+        self.pending = Some(task.abort_handle());
+        cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let result = task
                 .await
                 .map_err(|error| format!("服务请求失败：{error}"))
                 .and_then(|result| result);
             let _ = this.update_in(cx, |view, window, cx| {
-                view.busy = false;
+                view.pending = None;
                 match result {
                     Ok((added, services)) => {
                         if added {
@@ -102,13 +143,12 @@ impl Services {
     }
 
     fn open_form(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || window.has_active_dialog(cx) {
+        if self.pending.is_some() || window.has_active_dialog(cx) {
             return;
         }
         let owner = cx.weak_entity();
-        let runtime = self.runtime.clone();
         let notices = self.notices;
-        let form = cx.new(|cx| AddService::new(owner, runtime, notices, window, cx));
+        let form = cx.new(|cx| AddService::new(owner, notices, window, cx));
         let first_field = form.read(cx).description.clone();
         window.open_dialog(cx, move |dialog, _, cx| {
             let saving = form.read(cx).saving;
@@ -143,80 +183,118 @@ impl Services {
             [Some(("start", "启动", ServiceAction::Start)), None]
         };
 
+        let name = SharedString::from(service.description.clone());
+        let actions = h_flex()
+            .gap_2()
+            .children(controls.into_iter().flatten().map(|(key, label, action)| {
+                let button = Button::new((key, id))
+                    .small()
+                    .label(label)
+                    .disabled(self.pending.is_some());
+                let button = match action {
+                    ServiceAction::Start => button.primary().outline(),
+                    ServiceAction::Restart => button.ghost(),
+                    ServiceAction::Stop => button.danger().outline(),
+                };
+                button.on_click(cx.listener(move |view, _, window, cx| {
+                    view.run(
+                        Request::ControlService {
+                            id,
+                            action: action.clone(),
+                        },
+                        None,
+                        window,
+                        cx,
+                    );
+                }))
+            }));
+        service_columns(
+            div()
+                .id(("service-name", id))
+                .truncate()
+                .font_medium()
+                .child(name.clone())
+                .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx)),
+            h_flex()
+                .gap_2()
+                .text_color(status_color)
+                .child(div().size_1p5().rounded_full().bg(status_color))
+                .child(status),
+            div().text_color(cx.theme().muted_foreground).child(
+                service
+                    .pid
+                    .map_or_else(|| "—".into(), |pid| pid.to_string()),
+            ),
+            actions,
+        )
+        .id(("service", id))
+        .h(px(52.))
+        .text_sm()
+        .border_t_1()
+        .border_color(cx.theme().border)
+        .hover(|row| row.bg(cx.theme().list_hover))
+        .into_any_element()
+    }
+
+    fn service_table(&self, count: usize, cx: &Context<Self>) -> Div {
+        // uniform_list 会测量首行，然后只构建视口内的等高行。表头不参与滚动。
+        let rows = uniform_list(
+            "services-scroll",
+            count,
+            cx.processor(|view, range: Range<usize>, _, cx| {
+                let services = view.services.as_deref().unwrap_or_default();
+                range
+                    .filter_map(|index| services.get(index))
+                    .map(|service| view.render_service(service, cx))
+                    .collect()
+            }),
+        )
+        .track_scroll(&self.scroll)
+        .size_full();
+
         panel(cx)
-            .id(("service", id))
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_3()
+            .p_0()
+            .gap_0()
+            .min_h_0()
+            .flex_1()
+            .overflow_hidden()
             .child(
-                v_flex()
-                    .min_w_0()
-                    .gap_1()
+                service_columns("服务名称", "状态", "PID", "操作")
+                    .h(px(36.))
+                    .flex_shrink_0()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(cx.theme().muted_foreground)
+                    .bg(cx.theme().muted),
+            )
+            .child(
+                div()
+                    .relative()
+                    .min_h_0()
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(rows)
                     .child(
                         div()
-                            .truncate()
-                            .font_medium()
-                            .child(service.description.clone()),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .text_xs()
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .text_color(status_color)
-                                    .child(div().size_1p5().rounded_full().bg(status_color))
-                                    .child(status),
-                            )
-                            .children(service.pid.map(|pid| {
-                                div()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!("PID {pid}"))
-                            })),
+                            .absolute()
+                            .right_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(Scrollbar::width())
+                            .child(Scrollbar::vertical(&self.scroll).viewport_from_layout()),
                     ),
             )
-            .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .gap_2()
-                    .children(controls.into_iter().flatten().map(|(key, label, action)| {
-                        Button::new((key, id))
-                            .small()
-                            .label(label)
-                            .disabled(self.busy)
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.run(
-                                    Request::ControlService {
-                                        id,
-                                        action: action.clone(),
-                                    },
-                                    None,
-                                    window,
-                                    cx,
-                                );
-                            }))
-                    })),
-            )
-            .into_any_element()
     }
 }
 
 impl Render for Services {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let list = match &self.services {
-            Some(services) if !services.is_empty() => v_flex()
-                .gap_2()
-                .children(
-                    services
-                        .iter()
-                        .map(|service| self.render_service(service, cx)),
-                )
-                .into_any_element(),
+            Some(services) if !services.is_empty() => self.service_table(services.len(), cx),
             _ => panel(cx)
+                .flex_1()
+                .justify_center()
                 .items_center()
-                .py_9()
                 .gap_2()
                 .child(
                     div()
@@ -231,54 +309,54 @@ impl Render for Services {
                 )
                 .child(div().text_sm().font_semibold().child(match &self.services {
                     Some(_) => "暂无服务",
-                    None if self.busy => "正在加载服务列表…",
-                    None => "暂无服务列表",
-                }))
-                .into_any_element(),
+                    None if self.pending.is_some() => "正在加载服务列表…",
+                    None => "无法获取服务列表，请尝试刷新",
+                })),
         };
-        div()
-            .id("services-scroll")
+        v_flex()
             .size_full()
-            .overflow_y_scroll()
+            .p_4()
+            .gap_3()
             .child(
-                v_flex()
+                h_flex()
+                    .flex_shrink_0()
                     .gap_3()
-                    .p_3()
+                    .child(div().text_lg().font_semibold().child("服务管理"))
+                    .children(self.services.as_ref().map(|services| {
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("共 {} 项", services.len()))
+                    }))
+                    .child(div().flex_1())
                     .child(
                         h_flex()
-                            .justify_between()
-                            .gap_3()
-                            .child(div().text_lg().font_semibold().child("服务管理"))
+                            .gap_2()
                             .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(
-                                        Button::new("refresh-services")
-                                            .icon(Icon::from(IconName::RefreshCw))
-                                            .label("刷新")
-                                            .disabled(self.busy)
-                                            .on_click(cx.listener(|view, _, window, cx| {
-                                                view.refresh(window, cx)
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("add-service")
-                                            .icon(Icon::from(IconName::Plus))
-                                            .label("添加服务")
-                                            .primary()
-                                            .disabled(self.busy)
-                                            .on_click(cx.listener(Self::open_form)),
+                                Button::new("refresh-services")
+                                    .icon(Icon::from(IconName::RefreshCw))
+                                    .label("刷新")
+                                    .disabled(self.pending.is_some())
+                                    .on_click(
+                                        cx.listener(|view, _, window, cx| view.refresh(window, cx)),
                                     ),
+                            )
+                            .child(
+                                Button::new("add-service")
+                                    .icon(Icon::from(IconName::Plus))
+                                    .label("添加服务")
+                                    .primary()
+                                    .disabled(self.pending.is_some())
+                                    .on_click(cx.listener(Self::open_form)),
                             ),
-                    )
-                    .child(list),
+                    ),
             )
+            .child(list)
     }
 }
 
 struct AddService {
     services: WeakEntity<Services>,
-    runtime: Handle,
     notices: Notices,
     description: Entity<InputState>,
     path: Entity<InputState>,
@@ -294,7 +372,6 @@ struct AddService {
 impl AddService {
     fn new(
         services: WeakEntity<Services>,
-        runtime: Handle,
         notices: Notices,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -319,7 +396,6 @@ impl AddService {
             );
         Self {
             services,
-            runtime,
             notices,
             description,
             path,
@@ -343,7 +419,7 @@ impl AddService {
         if path.trim().is_empty() || self.saving {
             return;
         }
-        let runtime = self.runtime.clone();
+        let services = self.services.clone();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(200))
@@ -352,7 +428,15 @@ impl AddService {
             if !matches!(current, Ok(true)) {
                 return;
             }
-            if let Ok(Ok(items)) = runtime.spawn(client::query_path(path)).await {
+            let Ok(task) = services.update(cx, |services, _| {
+                let client = services.client.clone();
+                services
+                    .runtime
+                    .spawn(async move { client.query_path(path).await })
+            }) else {
+                return;
+            };
+            if let Ok(Ok(items)) = task.await {
                 let _ = this.update(cx, |form, cx| {
                     if !form.saving && form.query == query {
                         form.suggestions = items;
@@ -510,27 +594,28 @@ impl Render for AddService {
 }
 
 async fn update_services(
+    client: Client,
     request: Request,
 ) -> Result<(bool, Result<Vec<ServiceInfo>, String>), String> {
     let added = match request {
-        Request::ListServices => return Ok((false, list_services().await)),
-        Request::AddService { .. } => match client::send_request(request).await? {
+        Request::ListServices => return Ok((false, list_services(&client).await)),
+        Request::AddService { .. } => match client.send_request(request).await? {
             Response::ServiceAdded(_) => true,
             response => return Err(request_error(response)),
         },
-        _ => match client::send_request(request).await? {
+        _ => match client.send_request(request).await? {
             Response::Ok => false,
             response => return Err(request_error(response)),
         },
     };
-    let services = list_services()
+    let services = list_services(&client)
         .await
         .map_err(|error| format!("操作已完成，刷新服务列表失败：{error}"));
     Ok((added, services))
 }
 
-async fn list_services() -> Result<Vec<ServiceInfo>, String> {
-    match client::send_request(Request::ListServices).await? {
+async fn list_services(client: &Client) -> Result<Vec<ServiceInfo>, String> {
+    match client.send_request(Request::ListServices).await? {
         Response::Services(services) => Ok(services),
         response => Err(request_error(response)),
     }

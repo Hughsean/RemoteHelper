@@ -1,23 +1,20 @@
-use crate::state::{AppState, ServiceProcess};
+use crate::state::AppState;
 use anyhow::{Context, Result};
 use std::fs;
-use std::process::Stdio;
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 
-fn get_log_file(name: &str) -> Result<std::fs::File> {
+fn spawn_with_log(exe: &str, args: &[String], name: &str) -> Result<Child> {
     fs::create_dir_all("logs")?;
 
-    // 实现简单的日志轮转：如果文件 > 10MB，则进行轮转
-    let log_path = format!("logs/{}.log", name);
+    let log_path = format!("logs/{name}.log");
     if let Ok(metadata) = fs::metadata(&log_path)
         && metadata.len() > 10 * 1024 * 1024
     {
-        // 10MB
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or(std::time::Duration::from_secs(0))
+            .unwrap_or_default()
             .as_millis();
-        let backup_path = format!("logs/{}.{}.log", name, timestamp);
+        let backup_path = format!("logs/{name}.{timestamp}.log");
         tracing::info!(
             "轮转日志文件 {} -> {} (大小: {} MB)",
             log_path,
@@ -30,8 +27,13 @@ fn get_log_file(name: &str) -> Result<std::fs::File> {
     let file = fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(log_path)?;
-    Ok(file)
+        .open(log_path)
+        .context("无法创建日志文件")?;
+    Ok(Command::new(exe)
+        .args(args)
+        .stdout(file.try_clone()?)
+        .stderr(file)
+        .spawn()?)
 }
 
 pub async fn start_service(state: &AppState, id: usize) -> Result<()> {
@@ -46,13 +48,18 @@ pub async fn start_service(state: &AppState, id: usize) -> Result<()> {
             .context("服务 ID 未找到")?
     };
 
-    if is_service_running(state, id).await {
-        tracing::info!("服务 ID {} ({}) 已在运行，跳过启动", id, config.description);
-        return Ok(()); // 已在运行
+    // 检查到登记期间持有同一把锁，避免并发启动同一个服务。
+    let mut processes = state.service_processes.write().await;
+    if let Some(child) = processes.get_mut(&id) {
+        if child.try_wait()?.is_none() {
+            tracing::info!("服务 ID {} ({}) 已在运行，跳过启动", id, config.description);
+            return Ok(());
+        }
+        processes.remove(&id);
     }
 
     tracing::info!(
-        "正在启动服务 ID {}: {} (自动启动: {})",
+        "正在启动服务 ID {}: {} (自动启动: {:?})",
         id,
         config.description,
         config.auto_start
@@ -64,20 +71,8 @@ pub async fn start_service(state: &AppState, id: usize) -> Result<()> {
     );
 
     let log_name = format!("service_id({})_{}", id, config.description);
-    // 需要为 stdout 和 stderr 使用独立的文件句柄，因为 Stdio::from 会消费文件
-    let stdout_file = get_log_file(&log_name).context("无法创建日志文件")?;
-    let stderr_file = get_log_file(&log_name).context("无法创建日志文件")?;
-
-    // 系统服务模式：直接启动（不再支持用户模式）
-    tracing::info!("以系统服务模式启动 (直接生成)");
-    let mut cmd = Command::new(&config.exe_path);
-    cmd.args(&config.args)
-        .stdout(Stdio::from(stdout_file))
-        .stderr(Stdio::from(stderr_file));
-
-    let mut child = cmd
-        .spawn()
-        .context(format!("无法生成系统服务: {}", config.description))?;
+    let mut child = spawn_with_log(&config.exe_path, &config.args, &log_name)
+        .with_context(|| format!("无法生成系统服务: {}", config.description))?;
 
     let pid = child.id();
 
@@ -87,7 +82,7 @@ pub async fn start_service(state: &AppState, id: usize) -> Result<()> {
             config.description,
             pid
         );
-        let desc = config.description.clone();
+        let desc = config.description;
         tokio::spawn(async move {
             match child.wait().await {
                 Ok(status) => tracing::info!(
@@ -105,11 +100,7 @@ pub async fn start_service(state: &AppState, id: usize) -> Result<()> {
 
     tracing::info!("系统服务已生成，PID: {:?}", pid);
 
-    // 将 Child 句柄存储到进程表
-    {
-        let mut processes = state.service_processes.write().await;
-        processes.insert(id, ServiceProcess::new(child));
-    }
+    processes.insert(id, child);
 
     tracing::info!("服务 ID {} ({}) 启动成功", id, config.description);
 
@@ -117,39 +108,13 @@ pub async fn start_service(state: &AppState, id: usize) -> Result<()> {
 }
 
 pub async fn stop_service(state: &AppState, id: usize) -> Result<()> {
-    tracing::info!("正在尝试停止服务 ID: {}", id);
-
-    let handle_opt = {
-        let mut processes = state.service_processes.write().await;
-        processes.remove(&id)
+    let Some(mut child) = state.service_processes.write().await.remove(&id) else {
+        return Ok(());
     };
-
-    if let Some(mut sp) = handle_opt {
-        tracing::info!("找到服务 ID {} 的运行中进程，正在终止...", id);
-
-        let pid = sp.pid();
-        tracing::debug!("正在终止 Child 进程，PID: {:?}", pid);
-        // 系统模式：使用 Child 句柄 kill
-        if let Ok(Some(status)) = sp.try_wait() {
-            tracing::info!("服务 ID {} 已终止，状态: {:?}", id, status);
-            return Ok(());
-        }
-
-        sp.kill().await.context("无法终止进程")?;
-        tracing::info!("已发送终止信号到 Child 进程 PID: {:?}", pid);
-
-        let wait_result =
-            tokio::time::timeout(tokio::time::Duration::from_secs(5), sp.wait()).await;
-
-        match wait_result {
-            Ok(Ok(status)) => {
-                tracing::info!("服务 ID {} 退出，状态: {:?}", id, status)
-            }
-            Ok(Err(e)) => tracing::warn!("等待服务 ID {} 时出错: {}", id, e),
-            Err(_) => tracing::warn!("等待服务 ID {} 退出超时", id),
-        }
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        child.kill().await.context("无法终止进程")?;
     }
-
+    tracing::info!("服务 ID {id} 已停止");
     Ok(())
 }
 
@@ -167,65 +132,22 @@ pub async fn restart_service(state: &AppState, id: usize) -> Result<()> {
     Ok(())
 }
 
-pub async fn is_service_running(state: &AppState, id: usize) -> bool {
-    // 首先使用读锁检查进程是否存在
-    let has_process = {
-        let processes = state.service_processes.read().await;
-        processes.contains_key(&id)
-    };
-
-    if !has_process {
-        return false;
-    }
-
-    // 仅在需要检查/清理时获取写锁
-    let mut processes = state.service_processes.write().await;
-    if let Some(sp) = processes.get_mut(&id) {
-        // 系统模式：使用 try_wait 检查
-        match sp.try_wait() {
-            Ok(None) => true,
-            Ok(Some(_)) => {
-                // 进程已退出，从 map 中移除（清理）
-                processes.remove(&id);
-                false
-            }
-            Err(_) => false,
-        }
-    } else {
-        false
-    }
-}
-
-pub async fn start_web_tunnel(state: &AppState) -> Result<()> {
-    if !state.config.web_panel.enabled {
+pub async fn start_tunnel(state: &AppState) -> Result<()> {
+    let config = &state.config.server;
+    if !config.frpc_enabled {
         return Ok(());
     }
 
-    let config = &state.config.web_panel;
-    tracing::info!("正在启动 Web 面板隧道...");
+    tracing::info!("正在启动 frpc 隧道...");
     tracing::debug!(
-        "Web 隧道可执行文件: {}, 参数: {:?}",
+        "frpc 隧道可执行文件: {}, 参数: {:?}",
         config.frpc_exe_path,
         config.frpc_args
     );
 
-    let stdout_file = get_log_file("web_tunnel").context("无法创建日志文件")?;
-    let stderr_file = get_log_file("web_tunnel").context("无法创建日志文件")?;
-
-    let mut cmd = Command::new(&config.frpc_exe_path);
-    cmd.args(&config.frpc_args)
-        .stdout(Stdio::from(stdout_file))
-        .stderr(Stdio::from(stderr_file));
-
-    let child = cmd.spawn().context("无法生成 Web 隧道")?;
-    let pid = child.id();
-    tracing::info!("Web 隧道已生成，PID: {:?}", pid);
-
-    {
-        let mut tunnel = state.web_tunnel_process.lock().await;
-        *tunnel = Some(child);
-    }
-
-    tracing::info!("Web 隧道进程注册成功");
+    let child = spawn_with_log(&config.frpc_exe_path, &config.frpc_args, "tunnel")
+        .context("无法启动 frpc 隧道")?;
+    tracing::info!("frpc 隧道已启动，PID: {:?}", child.id());
+    *state.tunnel_process.lock().await = Some(child);
     Ok(())
 }

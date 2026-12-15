@@ -80,26 +80,38 @@ impl Default for ClientPreferences {
 
 impl Global for ClientPreferences {}
 
+fn settings_path(name: &str) -> io::Result<PathBuf> {
+    let dir = dirs::config_dir().ok_or_else(|| io::Error::other("无法定位客户端配置目录"))?;
+    Ok(dir.join("remotehelper").join(name))
+}
+
+pub(crate) fn load_settings<T: serde::de::DeserializeOwned + Default>(name: &str) -> T {
+    let result = settings_path(name)
+        .and_then(std::fs::read)
+        .and_then(|bytes| serde_json::from_slice(&bytes).map_err(io::Error::other));
+    result.unwrap_or_else(|error| {
+        if error.kind() != io::ErrorKind::NotFound {
+            tracing::warn!(%error, name, "无法加载客户端设置，使用默认值");
+        }
+        T::default()
+    })
+}
+
+pub(crate) fn save_settings(name: &str, value: &impl Serialize) -> io::Result<()> {
+    save_json(&settings_path(name)?, value)
+}
+
+fn save_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(value)?;
+    std::fs::create_dir_all(path.parent().expect("settings directory"))?;
+    common::storage::atomic_write(path, &bytes)
+}
+
 impl ClientPreferences {
-    pub(crate) fn path() -> Option<PathBuf> {
-        Some(dirs::config_dir()?.join("remotehelper/client-preferences.json"))
-    }
+    const FILE: &str = "client-preferences.json";
 
     pub(crate) fn load() -> Self {
-        let Some(path) = Self::path() else {
-            return Self::default();
-        };
-        let result = std::fs::read(path)
-            .and_then(|bytes| serde_json::from_slice(&bytes).map_err(io::Error::other));
-        match result {
-            Ok(preferences) => preferences,
-            Err(error) => {
-                if error.kind() != io::ErrorKind::NotFound {
-                    tracing::warn!(%error, "无法加载客户端偏好，使用默认设置");
-                }
-                Self::default()
-            }
-        }
+        load_settings(Self::FILE)
     }
 
     pub(crate) fn get(cx: &App) -> Self {
@@ -120,30 +132,8 @@ impl ClientPreferences {
         cx.set_global(self);
     }
 
-    pub(crate) async fn save(self) -> io::Result<()> {
-        let path = Self::path().ok_or_else(|| io::Error::other("无法定位客户端配置目录"))?;
-        self.save_to(&path).await
-    }
-
-    async fn save_to(self, path: &Path) -> io::Result<()> {
-        use tokio::io::AsyncWriteExt;
-
-        let bytes = serde_json::to_vec_pretty(&self).map_err(io::Error::other)?;
-        let dir = path.parent().expect("client preferences directory");
-        tokio::fs::create_dir_all(dir).await?;
-        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        let result = async {
-            let mut file = tokio::fs::File::create(&tmp).await?;
-            file.write_all(&bytes).await?;
-            file.sync_all().await?;
-            drop(file);
-            tokio::fs::rename(&tmp, path).await
-        }
-        .await;
-        if result.is_err() {
-            let _ = tokio::fs::remove_file(&tmp).await;
-        }
-        result
+    pub(crate) fn save(self) -> io::Result<()> {
+        save_settings(Self::FILE, &self)
     }
 }
 
@@ -169,8 +159,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_second_save_replaces_the_previous_preferences() {
+    #[test]
+    fn a_second_save_replaces_the_previous_preferences() {
         let dir = std::env::temp_dir().join(format!(
             "remotehelper-preferences-test-{}-{}",
             std::process::id(),
@@ -188,8 +178,8 @@ mod tests {
             start_page: StartPage::Services,
             refresh_rate: RefreshRate::ThreeSeconds,
         };
-        first.save_to(&path).await.unwrap();
-        second.save_to(&path).await.unwrap();
+        save_json(&path, &first).unwrap();
+        save_json(&path, &second).unwrap();
         let saved: ClientPreferences =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved, second);

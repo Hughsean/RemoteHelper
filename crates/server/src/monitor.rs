@@ -252,14 +252,8 @@ fn values(info: &SystemInfo, catalog: &Catalog) -> Vec<Option<u64>> {
                 "mem.total" => return (info.total_memory != 0).then_some(info.total_memory),
                 "gpu.mem.used" => return info.gpu_memory_usage,
                 "gpu.mem.total" => return info.gpu_total_memory,
-                "net.rx.rate" => {
-                    return (info.network_rx_speed_valid == Some(true))
-                        .then_some(info.network_rx_speed);
-                }
-                "net.tx.rate" => {
-                    return (info.network_tx_speed_valid == Some(true))
-                        .then_some(info.network_tx_speed);
-                }
+                "net.rx.rate" => return info.network_rx_speed,
+                "net.tx.rate" => return info.network_tx_speed,
                 "uptime" => return Some(info.uptime),
                 _ => None,
             };
@@ -309,8 +303,8 @@ impl Reader {
         self.sys.refresh_memory();
         let mut info = SystemInfo {
             timestamp,
-            sample_identity: Some(identity),
-            period_ms: Some(period_ms),
+            sample_identity: identity,
+            period_ms,
             cpu_usage: self.sys.global_cpu_usage(),
             cpu_model: self
                 .sys
@@ -348,10 +342,8 @@ impl Reader {
             .as_ref()
             .map_or((None, None), |previous| network_rates(previous, &current));
         self.last_net = Some(current);
-        info.network_rx_speed_valid = Some(rx.is_some());
-        info.network_rx_speed = rx.unwrap_or(0);
-        info.network_tx_speed_valid = Some(tx.is_some());
-        info.network_tx_speed = tx.unwrap_or(0);
+        info.network_rx_speed = rx;
+        info.network_tx_speed = tx;
 
         if self.nvml.is_none() && at >= self.nvml_retry {
             self.nvml = Nvml::init().ok();

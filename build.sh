@@ -48,11 +48,8 @@ fi
 deployment_target=15.0
 export MACOSX_DEPLOYMENT_TARGET="$deployment_target"
 
-version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repo_root/crates/app/Cargo.toml" | head -n 1)
-if [[ -z "$version" ]]; then
-  echo "无法从 crates/app/Cargo.toml 读取版本号。" >&2
-  exit 1
-fi
+package_id=$(cargo pkgid --locked -p App)
+version="${package_id##*@}"
 bundle_version="${version%%+*}"
 bundle_version="${bundle_version%%-*}"
 
@@ -60,7 +57,7 @@ printf '构建 RemoteHelper %s（macOS %s+）...\n' "$version" "$deployment_targ
 
 # 固定 target 目录，避免 ~/.cargo/config.toml 里的 build.target-dir 改变产物位置。
 unset CARGO_BUILD_TARGET
-cargo build --release -p App --target-dir "$repo_root/target"
+cargo build --locked --release -p App --target-dir "$repo_root/target"
 
 binary="$repo_root/target/release/App"
 if [[ ! -x "${binary}" ]]; then

@@ -1,34 +1,83 @@
-//! 全局状态模块 —— 客户端生命周期的可变量集中管理。
-//!
-//! 四个全局静态变量覆盖了从密钥到连接的完整客户端状态：
-//! - `SIGNING_KEY`: 解密后的 Ed25519 签名密钥与对应公钥
-//! - `SERVER_ADDRESS`: 目标服务器地址
-//! - `CONNECTION`: 当前已认证的加密连接
-//! - `MOCK_MODE`: 离线模拟开关
+//! 每次登录创建独立的客户端。克隆只共享同一次登录的连接和凭据。
+use std::sync::Arc;
 
-use crate::EncryptedConnection;
+use common::server_auth::ServerIdentity;
 use ed25519_dalek::SigningKey;
-use std::sync::LazyLock;
-use std::sync::Mutex;
-use std::sync::atomic::AtomicBool;
+use tokio::sync::Mutex;
 
-/// 解密后的 Ed25519 签名密钥与其 Base64 公钥。
-///
-/// 在登录页加载密钥文件并解密后填入。若为 `None` 则表示尚未认证。
-pub static SIGNING_KEY: LazyLock<Mutex<Option<(SigningKey, String)>>> =
-    LazyLock::new(|| Mutex::new(None));
+use crate::{
+    EncryptedConnection,
+    history::{CachePolicy, HistorySync},
+};
 
-/// 目标服务器地址，格式为 `host:port`。
-///
-/// 默认连接 `frp-egg.com:28450`，可在登录页修改。
-pub static SERVER_ADDRESS: LazyLock<Mutex<String>> =
-    LazyLock::new(|| Mutex::new("frp-egg.com:28450".to_string()));
+#[derive(Clone)]
+pub struct Client {
+    pub(super) remote: Option<Arc<Remote>>,
+}
 
-/// 当前已认证的加密连接。
-///
-/// 请求过程中若发现连接已断开则自动重建。
-pub static CONNECTION: LazyLock<tokio::sync::Mutex<Option<EncryptedConnection>>> =
-    LazyLock::new(|| tokio::sync::Mutex::new(None));
+pub(super) struct Remote {
+    pub address: String,
+    pub identity: ServerIdentity,
+    pub signing_key: SigningKey,
+    pub public_key: String,
+    pub channel: Mutex<Channel>,
+}
 
-/// Mock 模式开关 —— 启用后所有请求返回合成数据，不连接服务器。
-pub static MOCK_MODE: LazyLock<AtomicBool> = LazyLock::new(|| AtomicBool::new(false));
+pub(super) struct Channel {
+    pub connection: Option<EncryptedConnection>,
+    pub buffer: Vec<u8>,
+}
+
+impl Client {
+    pub fn new(
+        address: String,
+        connection: EncryptedConnection,
+        signing_key: SigningKey,
+        public_key: String,
+    ) -> Self {
+        Self {
+            remote: Some(Arc::new(Remote {
+                address,
+                identity: connection.server_identity().clone(),
+                signing_key,
+                public_key,
+                channel: Mutex::new(Channel {
+                    connection: Some(connection),
+                    buffer: vec![0; 65_536],
+                }),
+            })),
+        }
+    }
+
+    /// 模拟会话不持有网络连接或密钥。
+    pub fn mock() -> Self {
+        Self { remote: None }
+    }
+
+    pub fn address(&self) -> Option<&str> {
+        self.remote.as_ref().map(|remote| remote.address.as_str())
+    }
+
+    pub fn server_identity(&self) -> Option<&ServerIdentity> {
+        self.remote.as_ref().map(|remote| &remote.identity)
+    }
+
+    pub fn public_key(&self) -> Option<&str> {
+        self.remote
+            .as_ref()
+            .map(|remote| remote.public_key.as_str())
+    }
+
+    pub fn history_sync(&self, policy: CachePolicy) -> Option<Arc<HistorySync>> {
+        let remote = self.remote.as_ref()?;
+        HistorySync::from_verified(
+            remote.address.clone(),
+            &remote.identity,
+            remote.signing_key.clone(),
+            remote.public_key.clone(),
+            policy,
+        )
+        .ok()
+        .map(Arc::new)
+    }
+}

@@ -1,20 +1,13 @@
-use std::ffi::OsString;
-use std::os::windows::ffi::OsStrExt;
+use crate::driver::error::{DriverError, DriverResult};
 use std::path::Path;
 use std::ptr;
-use winapi::um::errhandlingapi::GetLastError;
-use winapi::um::winnt::SERVICE_DEMAND_START;
-use winapi::um::winsvc::{
+use windows_sys::Win32::Foundation::GetLastError;
+use windows_sys::Win32::System::Services::{
     CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW,
     OpenServiceW, QueryServiceStatus, SC_HANDLE, SC_MANAGER_ALL_ACCESS, SERVICE_ALL_ACCESS,
-    SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_STATUS, SERVICE_STOPPED, StartServiceW,
+    SERVICE_CONTROL_STOP, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, SERVICE_KERNEL_DRIVER,
+    SERVICE_RUNNING, SERVICE_STATUS, SERVICE_STOPPED, StartServiceW,
 };
-
-// 定义可能不可用的服务常量
-use tracing;
-
-const SERVICE_KERNEL_DRIVER: u32 = 0x00000001;
-use crate::driver::error::{DriverError, DriverResult};
 
 /// Windows service manager for driver loading
 pub struct DriverService {
@@ -80,7 +73,7 @@ impl DriverService {
                     SERVICE_ALL_ACCESS,
                     SERVICE_KERNEL_DRIVER,
                     SERVICE_DEMAND_START,
-                    1, // SERVICE_ERROR_NORMAL
+                    SERVICE_ERROR_NORMAL,
                     driver_path_wide.as_ptr(),
                     ptr::null(),
                     ptr::null_mut(),
@@ -102,7 +95,7 @@ impl DriverService {
         self.service_handle = Some(service_handle);
 
         // 检查当前服务状态
-        let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+        let mut status = SERVICE_STATUS::default();
         let status_result = unsafe { QueryServiceStatus(service_handle, &mut status) };
 
         if status_result == 0 {
@@ -117,7 +110,7 @@ impl DriverService {
         if status.dwCurrentState != SERVICE_RUNNING {
             tracing::info!("Starting service...");
 
-            let start_result = unsafe { StartServiceW(service_handle, 0, ptr::null_mut()) };
+            let start_result = unsafe { StartServiceW(service_handle, 0, ptr::null()) };
 
             if start_result == 0 {
                 let error_code = unsafe { GetLastError() };
@@ -140,7 +133,7 @@ impl DriverService {
         tracing::info!("Stopping driver service: {}", self.service_name);
 
         if let Some(service_handle) = self.service_handle {
-            let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+            let mut status = SERVICE_STATUS::default();
 
             let stop_result =
                 unsafe { ControlService(service_handle, SERVICE_CONTROL_STOP, &mut status) };
@@ -171,7 +164,7 @@ impl DriverService {
             let start_time = std::time::Instant::now();
 
             loop {
-                let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+                let mut status = SERVICE_STATUS::default();
                 let query_result = unsafe { QueryServiceStatus(service_handle, &mut status) };
 
                 if query_result == 0 {
@@ -202,7 +195,7 @@ impl DriverService {
     /// Check if service is running
     pub fn is_running(&self) -> bool {
         if let Some(service_handle) = self.service_handle {
-            let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+            let mut status = SERVICE_STATUS::default();
             let result = unsafe { QueryServiceStatus(service_handle, &mut status) };
 
             return result != 0 && status.dwCurrentState == SERVICE_RUNNING;
@@ -237,10 +230,7 @@ impl Drop for DriverService {
 
 /// 将字符串转换为宽字符串（UTF-16）
 fn to_wide_string(s: &str) -> Vec<u16> {
-    OsString::from(s)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
+    s.encode_utf16().chain([0]).collect()
 }
 
 #[cfg(test)]

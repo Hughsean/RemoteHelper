@@ -2,11 +2,12 @@ use crate::preferences::{Appearance, ClientPreferences, Motion, RefreshRate, Sta
 use crate::theme;
 use crate::ui::{nav_variant, panel};
 use crate::views::history_settings::{
-    HistoryPreferences, HistorySection, HistorySettings, HistorySettingsChange,
+    HistoryPreferences, HistorySection, HistorySettings, HistorySettingsChange, HistorySources,
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::base::{Disableable, StyledExt};
 use gpui_kit::component::{
-    ActiveTheme, Sizable,
+    ActiveTheme, Icon, Sizable,
     button::{Button, ButtonVariants},
     h_flex, v_flex,
 };
@@ -31,6 +32,16 @@ impl Section {
         Self::Server,
         Self::About,
     ];
+
+    fn icon(self) -> IconName {
+        match self {
+            Self::Appearance => IconName::Palette,
+            Self::Monitor => IconName::Monitor,
+            Self::LocalCache => IconName::HardDrive,
+            Self::Server => IconName::Server,
+            Self::About => IconName::Info,
+        }
+    }
 
     fn title(self) -> &'static str {
         match self {
@@ -71,8 +82,7 @@ impl Settings {
             HistorySettings::new(
                 runtime.clone(),
                 String::new(),
-                None,
-                None,
+                HistorySources::default(),
                 HistoryPreferences::default(),
                 move |change, _, cx| {
                     if matches!(change, HistorySettingsChange::Preferences(_)) {
@@ -163,13 +173,10 @@ impl Settings {
         }
         cx.set_global(SavingPreferences);
         self.save_error = None;
-        let task = self.runtime.spawn(preferences.save());
+        let task = self.runtime.spawn_blocking(move || preferences.save());
         cx.spawn(async move |this, cx| {
-            let result = task
-                .await
-                .map_err(|error| error.to_string())
-                .and_then(|result| result.map_err(|error| error.to_string()));
-            let _ = cx.update(|cx| {
+            let result = task.await.map_err(std::io::Error::other).flatten();
+            cx.update(|cx| {
                 cx.remove_global::<SavingPreferences>();
                 if result.is_ok() {
                     preferences.install(cx);
@@ -177,7 +184,7 @@ impl Settings {
                 cx.refresh_windows();
             });
             let _ = this.update(cx, |view, cx| {
-                view.save_error = result.err();
+                view.save_error = result.err().map(|err| err.to_string());
                 cx.notify();
             });
         })
@@ -197,13 +204,14 @@ impl Settings {
         let muted = cx.theme().muted_foreground;
         let disabled = !available || cx.has_global::<SavingPreferences>();
         panel(cx)
+            .p_4()
             .gap_2()
-            .child(div().font_semibold().child(title))
+            .child(div().text_sm().font_semibold().child(title))
             .child(div().text_sm().text_color(muted).child(description))
             .child(
                 h_flex()
                     .flex_wrap()
-                    .gap_2()
+                    .gap_1()
                     .children(
                         values
                             .iter()
@@ -393,10 +401,12 @@ impl Settings {
 impl Render for Settings {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let sidebar = v_flex()
-            .w(px(164.))
+            .w(px(176.))
             .flex_shrink_0()
             .p_3()
-            .gap_2()
+            .pt_5()
+            .gap_1()
+            .bg(cx.theme().group_box.opacity(0.48))
             .border_r_1()
             .border_color(cx.theme().border)
             .child(
@@ -411,7 +421,16 @@ impl Render for Settings {
                 Button::new(("settings-category", section as usize))
                     .small()
                     .with_variant(nav_variant(self.section == section, cx))
-                    .label(section.title())
+                    .h(px(36.))
+                    .rounded(px(8.))
+                    .accessibility_label(section.title())
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(Icon::from(section.icon()).small())
+                            .child(section.title()),
+                    )
                     .on_click(cx.listener(move |view, _, window, cx| {
                         if view.section != section {
                             view.section = section;
@@ -446,9 +465,9 @@ impl Render for Settings {
                     .child(
                         v_flex()
                             .w_full()
-                            .max_w(px(800.))
+                            .max_w(px(880.))
                             .mx_auto()
-                            .p_4()
+                            .p_5()
                             .gap_3()
                             .child(
                                 div()

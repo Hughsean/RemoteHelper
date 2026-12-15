@@ -23,8 +23,6 @@ pub mod ioctl;
 pub mod pawn_module;
 pub mod service_manager;
 
-use tracing;
-
 // Re-export main types
 pub use driver_resource::DriverResource;
 pub use error::{DriverError, DriverResult};
@@ -293,11 +291,9 @@ pub fn init_driver() -> DriverResult<()> {
 
 /// Check if official PawnIO driver is installed and running
 pub fn check_official_pawnio() -> bool {
-    use std::ffi::OsString;
-    use std::os::windows::ffi::OsStrExt;
-    use winapi::um::winsvc::{
+    use windows_sys::Win32::System::Services::{
         CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
-        SERVICE_QUERY_STATUS,
+        SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS,
     };
 
     unsafe {
@@ -310,12 +306,8 @@ pub fn check_official_pawnio() -> bool {
         }
 
         // Try to open PawnIO service
-        let service_name: Vec<u16> = OsString::from("PawnIO")
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-
-        let service_handle = OpenServiceW(scm_handle, service_name.as_ptr(), SERVICE_QUERY_STATUS);
+        let service_handle =
+            OpenServiceW(scm_handle, windows_sys::w!("PawnIO"), SERVICE_QUERY_STATUS);
 
         if service_handle.is_null() {
             tracing::debug!("PawnIO service not found");
@@ -324,11 +316,10 @@ pub fn check_official_pawnio() -> bool {
         }
 
         // Query service status
-        let mut status = std::mem::zeroed();
+        let mut status = SERVICE_STATUS::default();
         let result = QueryServiceStatus(service_handle, &mut status);
 
-        let is_running =
-            result != 0 && status.dwCurrentState == winapi::um::winsvc::SERVICE_RUNNING;
+        let is_running = result != 0 && status.dwCurrentState == SERVICE_RUNNING;
 
         tracing::debug!(
             "PawnIO service query result: {}, state: {}",
@@ -349,32 +340,12 @@ pub fn connect_official_pawnio() -> DriverResult<IoctlInterface> {
 
     // LibreHardwareMonitor opens the kernel device path directly. Keep the
     // DOS-device form as a fallback for older/custom installs.
-    let device_names = [r"\\?\GLOBALROOT\Device\PawnIO", r"\\.\PawnIO"];
-    let mut last_error = None;
-
-    for device_name in device_names {
-        match IoctlInterface::new(device_name) {
-            Ok(ioctl) => {
-                tracing::info!(
-                    "Successfully connected to official PawnIO driver via {}",
-                    device_name
-                );
-                return Ok(ioctl);
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "Failed to connect to official PawnIO driver via {}: {}",
-                    device_name,
-                    e
-                );
-                last_error = Some(e);
-            }
-        }
-    }
-
-    Err(last_error.unwrap_or_else(|| {
-        DriverError::IoctlError("No official PawnIO device path was attempted".to_string())
-    }))
+    let connect = |path: &str| {
+        IoctlInterface::new(path)
+            .inspect(|_| tracing::info!("Connected to official PawnIO driver via {path}"))
+            .inspect_err(|error| tracing::warn!("Failed to connect via {path}: {error}"))
+    };
+    connect(r"\\?\GLOBALROOT\Device\PawnIO").or_else(|_| connect(r"\\.\PawnIO"))
 }
 
 /// Get default driver instance

@@ -5,10 +5,31 @@
 
 use crate::theme;
 use crate::ui::trend_title;
-use crate::views::trend::{SERIES, TrendPlot, series_colors};
+use crate::views::trend::{LivePoint, SERIES, TrendPlot, series_colors};
+use common::SampleIdentity;
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::*;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const PERIOD_MS: u32 = 2_000;
+const SEED_COUNT: u64 = 3_600;
+
+fn preview_point(first: i64, index: u64) -> LivePoint {
+    let phase = index as f32 / 41.;
+    LivePoint::new(
+        first + index as i64 * i64::from(PERIOD_MS),
+        SampleIdentity {
+            session_id: [1; 16],
+            sample_seq: index + 1,
+        },
+        PERIOD_MS,
+        [
+            Some(35.0 + 28.0 * phase.sin() + 4.0 * (phase * 7.).sin()),
+            Some(46.0 + 12.0 * (phase * 0.37).cos()),
+            Some(22.0 + 18.0 * (phase * 0.9).sin().abs()),
+        ],
+    )
+}
 
 struct Preview {
     trend: Entity<TrendPlot>,
@@ -19,27 +40,24 @@ impl Preview {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_millis() as u64);
+            .map_or(0, |elapsed| elapsed.as_millis() as i64);
         let trend = cx.new(TrendPlot::new);
         // 两小时、两秒一条的合成历史。
-        trend.update(cx, |plot, cx| plot.seed(now, 2_000, 3_600, cx));
+        let first = now - (SEED_COUNT - 1) as i64 * i64::from(PERIOD_MS);
+        trend.update(cx, |plot, cx| {
+            plot.extend_live((0..SEED_COUNT).map(|index| preview_point(first, index)), cx);
+        });
 
         let feeding = trend.clone();
         let polling = cx.spawn_in(window, async move |_, cx| {
-            let mut index = 3_600usize;
+            // 预览按两倍速播放，沿用初始历史的采样序号和曲线相位。
+            let mut index = SEED_COUNT;
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(1_000))
-                    .await;
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                feeding.update(cx, |plot, cx| {
+                    plot.extend_live([preview_point(first, index)], cx)
+                });
                 index += 1;
-                let at = now + (index as u64 - 3_600) * 2_000;
-                let phase = index as f32 / 41.;
-                let values = [
-                    Some(35.0 + 28.0 * phase.sin() + 4.0 * (phase * 7.).sin()),
-                    Some(46.0 + 12.0 * (phase * 0.37).cos()),
-                    Some(22.0 + 18.0 * (phase * 0.9).sin().abs()),
-                ];
-                feeding.update(cx, |plot, cx| plot.record(at, values, cx));
             }
         });
 
@@ -116,8 +134,8 @@ impl Render for Preview {
 }
 
 /// 打开预览窗口。
-pub(crate) fn open(cx: &mut App) -> Result<()> {
-    gpui_kit::open_window(
+pub(crate) fn open(cx: &mut App) {
+    let opening = gpui_kit::open_window(
         WindowOptions {
             titlebar: Some(TitlebarOptions {
                 title: Some("RemoteHelper 预览".into()),
@@ -136,6 +154,12 @@ pub(crate) fn open(cx: &mut App) -> Result<()> {
             theme::bind_window(window, cx);
             cx.new(|cx| Preview::new(window, cx))
         },
-    )?;
-    Ok(())
+    );
+    cx.spawn(async move |cx| {
+        if let Err(error) = opening.await {
+            tracing::error!(%error, "无法打开预览窗口");
+            cx.update(|cx| cx.quit());
+        }
+    })
+    .detach();
 }

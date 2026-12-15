@@ -3,22 +3,29 @@
 use crate::notifications::Notices;
 use crate::preferences::{ClientPreferences, StartPage};
 use crate::theme;
-use crate::ui::{ConnectionStatus, page_tab};
+use crate::ui::{ConnectionStatus, brand_mark, nav_variant};
 use crate::views::{
     Dashboard, Login, Services,
-    history_settings::{HistoryPreferences, HistorySettings, HistorySettingsChange},
+    history_settings::{
+        HistoryPreferences, HistorySettings, HistorySettingsChange, HistorySources,
+    },
     settings::{Settings, SettingsSession},
 };
-use client::history::{HistoryCache, HistorySync, SavedHistory};
+use client::{
+    Client,
+    history::{HistoryCache, SavedHistory},
+};
 use gpui_kit::assets::IconName;
+use gpui_kit::base::StyledExt;
 use gpui_kit::component::{
     ActiveTheme, Icon, Sizable,
     animation::cubic_bezier,
     button::{Button, ButtonVariants},
     h_flex, v_flex,
 };
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 use tokio::runtime::Handle;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -28,22 +35,19 @@ enum Page {
     Settings,
 }
 
-/// 关闭前的界面：存在即代表关闭时已登录，缺省代表停在登录页。
-///
-/// 登录凭据与连接保存在 `client` 的进程级全局里，关窗不会丢失，
-/// 所以重开窗口时只要重建 [`Session`] 即可回到原来的页面。
+/// macOS 关窗后保留当前登录，重开时复用同一会话。退出登录会一起清除。
 #[derive(Clone)]
 struct LastScreen {
-    address: String,
+    client: Client,
     page: Page,
 }
 
 impl Global for LastScreen {}
 
 impl LastScreen {
-    fn remember(address: &str, page: Page, cx: &mut App) {
+    fn remember(client: &Client, page: Page, cx: &mut App) {
         cx.set_global(Self {
-            address: address.to_string(),
+            client: client.clone(),
             page,
         });
     }
@@ -82,35 +86,22 @@ struct Session {
     address: String,
     page: Page,
     dashboard: Entity<Dashboard>,
-    services: Entity<Services>,
+    services: Option<Entity<Services>>,
     history_settings: Entity<HistorySettings>,
     preferences: HistoryPreferences,
-    remote: Option<HistoryRemote>,
-    offline: Option<(HistoryCache, Option<i64>)>,
-    sync: Option<Arc<HistorySync>>,
+    client: Option<Client>,
+    sources: HistorySources,
     connection_status: Entity<ConnectionStatus>,
+    toolbar: Entity<SessionBar>,
+    footer: Entity<SessionBar>,
 }
 
-#[derive(Clone)]
-struct HistoryRemote {
+struct SessionStart {
     address: String,
-    identity: common::server_auth::ServerIdentity,
-    key: client::SigningKey,
-    public_key: String,
-}
-
-impl HistoryRemote {
-    fn sync(&self, preferences: &HistoryPreferences) -> Option<Arc<HistorySync>> {
-        HistorySync::from_verified(
-            self.address.clone(),
-            &self.identity,
-            self.key.clone(),
-            self.public_key.clone(),
-            preferences.cache,
-        )
-        .ok()
-        .map(Arc::new)
-    }
+    page: Page,
+    client: Option<Client>,
+    offline: Option<(HistoryCache, Option<i64>)>,
+    preferences: HistoryPreferences,
 }
 
 impl RemoteHelper {
@@ -154,7 +145,7 @@ impl RemoteHelper {
         };
         // 重开窗口时回到关闭前的界面，而不是从登录页重新开始。
         if let Some(remembered) = cx.try_global::<LastScreen>().cloned() {
-            this.enter_session(remembered.address, remembered.page, window, cx);
+            this.enter_session(remembered.client, remembered.page, window, cx);
         }
         #[cfg(target_os = "macos")]
         cx.set_global(MainView(cx.weak_entity()));
@@ -163,7 +154,7 @@ impl RemoteHelper {
 
     pub(crate) fn open_session(
         &mut self,
-        address: String,
+        client: Client,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -171,49 +162,26 @@ impl RemoteHelper {
             StartPage::Monitor => Page::Dashboard,
             StartPage::Services => Page::Services,
         };
-        self.enter_session(address, page, window, cx);
+        self.enter_session(client, page, window, cx);
         self.start_slide(point(px(0.), px(18.)), true);
     }
 
     fn enter_session(
         &mut self,
-        address: String,
+        client: Client,
         page: Page,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let remote_key = if let Ok(connection) = client::CONNECTION.try_lock() {
-            let identity = connection
-                .as_ref()
-                .and_then(|c| c.server_identity())
-                .cloned();
-            let registered = client::SERVER_ADDRESS
-                .lock()
-                .ok()
-                .is_some_and(|a| *a == address);
-            let key = registered
-                .then(|| client::SIGNING_KEY.lock().ok().and_then(|k| k.clone()))
-                .flatten();
-            key.map(|(key, public_key)| {
-                let remote = identity.map(|identity| HistoryRemote {
-                    address: address.clone(),
-                    identity,
-                    key,
-                    public_key: public_key.clone(),
-                });
-                (remote, public_key)
-            })
-        } else {
-            None
-        };
-        let (remote, public_key) = remote_key.unwrap_or_default();
+        let address = client.address().unwrap_or("模拟数据").to_owned();
         self.make_session(
-            address,
-            page,
-            remote,
-            None,
-            public_key,
-            HistoryPreferences::default(),
+            SessionStart {
+                address,
+                page,
+                client: Some(client),
+                offline: None,
+                preferences: HistoryPreferences::default(),
+            },
             window,
             cx,
         );
@@ -235,23 +203,26 @@ impl RemoteHelper {
         .detach();
     }
 
-    fn make_session(
-        &mut self,
-        address: String,
-        page: Page,
-        remote: Option<HistoryRemote>,
-        offline: Option<(HistoryCache, Option<i64>)>,
-        public_key: String,
-        preferences: HistoryPreferences,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn make_session(&mut self, start: SessionStart, window: &mut Window, cx: &mut Context<Self>) {
+        let SessionStart {
+            address,
+            page,
+            client,
+            offline,
+            preferences,
+        } = start;
         self.session_epoch = self.session_epoch.wrapping_add(1);
         let epoch = self.session_epoch;
         let root = cx.weak_entity();
-        let sync = remote.as_ref().and_then(|remote| remote.sync(&preferences));
+        let sources = HistorySources {
+            sync: client
+                .as_ref()
+                .and_then(|client| client.history_sync(preferences.cache)),
+            offline,
+        };
+        let offline = sources.offline.is_some();
         let connection_status = cx.new(|_| {
-            if offline.is_some() {
+            if offline {
                 ConnectionStatus::Offline
             } else {
                 ConnectionStatus::Connecting
@@ -260,31 +231,41 @@ impl RemoteHelper {
         let dashboard = cx.new(|cx| {
             Dashboard::new(
                 self.runtime.clone(),
+                client.clone(),
                 self.notices,
                 connection_status.clone(),
                 cx,
             )
         });
         dashboard.update(cx, |view, cx| {
-            view.set_polling(offline.is_none() && page == Page::Dashboard, cx);
+            view.set_active(page == Page::Dashboard, cx);
             view.history_sources(
                 self.runtime.clone(),
-                sync.clone(),
-                offline.as_ref().map(|(cache, _)| cache.clone()),
-                offline.as_ref().and_then(|(_, anchor)| *anchor),
-                preferences.trend_window,
-                preferences.cache.refresh_interval,
+                sources.clone(),
+                preferences,
                 false,
                 cx,
             );
         });
-        let services = cx.new(|_| Services::new(self.runtime.clone(), self.notices));
+        let services = client.as_ref().map(|client| {
+            LastScreen::remember(client, page, cx);
+            let services =
+                cx.new(|_| Services::new(self.runtime.clone(), client.clone(), self.notices));
+            if page == Page::Services {
+                services.update(cx, |view, cx| view.refresh(window, cx));
+            }
+            services
+        });
+        let public_key = client
+            .as_ref()
+            .and_then(Client::public_key)
+            .unwrap_or_default()
+            .to_owned();
         let history_settings = cx.new(|cx| {
             HistorySettings::new(
                 self.runtime.clone(),
                 public_key,
-                sync.clone(),
-                offline.as_ref().map(|(cache, _)| cache.clone()),
+                sources.clone(),
                 preferences,
                 move |change, window, cx| {
                     let _ = root.update(cx, |view, cx| {
@@ -297,22 +278,17 @@ impl RemoteHelper {
                 cx,
             )
         });
-        if page == Page::Services && offline.is_none() {
-            services.update(cx, |view, cx| view.refresh(window, cx));
-        }
-        if offline.is_none() {
-            LastScreen::remember(&address, page, cx);
-        }
         self.offline_choices = None;
         self.login_settings = false;
         self.settings.update(cx, |view, cx| {
             view.set_session(
                 Some(SettingsSession {
                     address: address.clone(),
-                    fingerprint: remote
+                    fingerprint: client
                         .as_ref()
-                        .map(|remote| remote.identity.fingerprint.clone()),
-                    offline: offline.is_some(),
+                        .and_then(Client::server_identity)
+                        .map(|identity| identity.fingerprint.clone()),
+                    offline,
                     history: history_settings.clone(),
                 }),
                 window,
@@ -322,16 +298,20 @@ impl RemoteHelper {
                 view.opened(window, cx);
             }
         });
+        let owner = cx.entity();
+        let toolbar = cx.new(|cx| SessionBar::new(&owner, None, cx));
+        let footer = cx.new(|cx| SessionBar::new(&owner, Some(&dashboard), cx));
         self.session = Some(Session {
+            toolbar,
+            footer,
             address,
             page,
             dashboard,
             services,
             history_settings,
             preferences,
-            remote,
-            offline,
-            sync,
+            client,
+            sources,
             connection_status,
         });
         cx.notify();
@@ -350,17 +330,15 @@ impl RemoteHelper {
         let clear = matches!(&change, HistorySettingsChange::CacheCleared);
         if let HistorySettingsChange::Preferences(preferences) = change {
             session.preferences = preferences;
-            session.sync = session
-                .remote
+            session.sources.sync = session
+                .client
                 .as_ref()
-                .and_then(|remote| remote.sync(&session.preferences));
+                .and_then(|client| client.history_sync(session.preferences.cache));
         }
-        let cache = session.offline.as_ref().map(|(cache, _)| cache.clone());
-        let anchor = session.offline.as_ref().and_then(|(_, anchor)| *anchor);
         if preferences_changed {
             session.history_settings.update(cx, |view, cx| {
                 view.apply_preferences(session.preferences, window, cx);
-                view.set_sources(session.sync.clone(), cache.clone(), cx);
+                view.set_sources(session.sources.clone(), cx);
             });
             if session.page == Page::Settings {
                 self.settings.update(cx, |view, cx| view.opened(window, cx));
@@ -369,11 +347,8 @@ impl RemoteHelper {
         session.dashboard.update(cx, |view, cx| {
             view.history_sources(
                 self.runtime.clone(),
-                session.sync.clone(),
-                cache,
-                anchor,
-                session.preferences.trend_window,
-                session.preferences.cache.refresh_interval,
+                session.sources.clone(),
+                session.preferences,
                 clear || preferences_changed,
                 cx,
             )
@@ -384,16 +359,15 @@ impl RemoteHelper {
     fn show_services(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(session) = &mut self.session
             && session.page != Page::Services
-            && session.offline.is_none()
+            && let Some(services) = &session.services
+            && let Some(client) = &session.client
         {
             session.page = Page::Services;
             session
                 .dashboard
-                .update(cx, |view, cx| view.set_polling(false, cx));
-            session
-                .services
-                .update(cx, |view, cx| view.refresh(window, cx));
-            LastScreen::remember(&session.address, Page::Services, cx);
+                .update(cx, |view, cx| view.set_active(false, cx));
+            services.update(cx, |view, cx| view.refresh(window, cx));
+            LastScreen::remember(client, Page::Services, cx);
             self.start_slide(point(px(28.), px(0.)), false);
             cx.notify();
         }
@@ -404,12 +378,11 @@ impl RemoteHelper {
             && session.page != Page::Dashboard
         {
             session.page = Page::Dashboard;
-            let online = session.offline.is_none();
             session
                 .dashboard
-                .update(cx, |view, cx| view.set_polling(online, cx));
-            if online {
-                LastScreen::remember(&session.address, Page::Dashboard, cx);
+                .update(cx, |view, cx| view.set_active(true, cx));
+            if let Some(client) = &session.client {
+                LastScreen::remember(client, Page::Dashboard, cx);
             }
             self.start_slide(point(px(-28.), px(0.)), false);
             cx.notify();
@@ -427,9 +400,9 @@ impl RemoteHelper {
                 session.page = Page::Settings;
                 session
                     .dashboard
-                    .update(cx, |view, cx| view.set_polling(false, cx));
-                if session.offline.is_none() {
-                    LastScreen::remember(&session.address, Page::Settings, cx);
+                    .update(cx, |view, cx| view.set_active(false, cx));
+                if let Some(client) = &session.client {
+                    LastScreen::remember(client, Page::Settings, cx);
                 }
                 self.start_slide(point(px(28.), px(0.)), false);
             }
@@ -481,7 +454,7 @@ impl RemoteHelper {
                 HistoryCache::open_saved(&saved.fingerprint, saved.store_id, preferences.cache)
                     .await?;
             let anchor = cache
-                .latest_wall_ms()
+                .latest_cached_sample_ms()
                 .await?
                 .or(cache
                     .extent()
@@ -500,12 +473,13 @@ impl RemoteHelper {
                 if view.session_epoch == epoch && view.session.is_none() {
                     match result {
                         Ok((cache, anchor, preferences)) => view.make_session(
-                            address,
-                            Page::Dashboard,
-                            None,
-                            Some((cache, anchor)),
-                            String::new(),
-                            preferences,
+                            SessionStart {
+                                address,
+                                page: Page::Dashboard,
+                                client: None,
+                                offline: Some((cache, anchor)),
+                                preferences,
+                            },
                             window,
                             cx,
                         ),
@@ -548,7 +522,7 @@ fn slide_in(content: AnyElement, slide: Option<PageSlide>, cx: &App) -> AnyEleme
         .overflow_hidden()
         .child(div().absolute().size_full().child(content).with_animation(
             ("page-enter", slide.id),
-            Animation::new(Duration::from_millis(250)).with_easing(cubic_bezier(0.1, 0.9, 0.2, 1.)),
+            Animation::new(Duration::from_millis(175)).with_easing(cubic_bezier(0.1, 0.9, 0.2, 1.)),
             move |element, progress| {
                 let remaining = 1. - progress;
                 element
@@ -559,6 +533,117 @@ fn slide_in(content: AnyElement, slide: Option<PageSlide>, cx: &App) -> AnyEleme
         .into_any_element()
 }
 
+/// 趋势动画不改变导航或底栏。只在切页、状态或刷新间隔变化时重建这些控件。
+struct SessionBar {
+    owner: WeakEntity<RemoteHelper>,
+    is_footer: bool,
+}
+
+impl SessionBar {
+    fn new(
+        owner: &Entity<RemoteHelper>,
+        interval_source: Option<&Entity<Dashboard>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe(owner, |_, _, cx| cx.notify()).detach();
+        if let Some(dashboard) = interval_source {
+            cx.observe(dashboard, |_, _, cx| cx.notify()).detach();
+        }
+        Self {
+            owner: owner.downgrade(),
+            is_footer: interval_source.is_some(),
+        }
+    }
+}
+
+impl Render for SessionBar {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(owner) = self.owner.upgrade() else {
+            return div();
+        };
+        let Some(session) = &owner.read(cx).session else {
+            return div();
+        };
+        let offline = session.sources.offline.is_some();
+        let bar = h_flex()
+            .size_full()
+            .px_4()
+            .gap_2()
+            .border_color(cx.theme().border);
+        if self.is_footer {
+            return bar
+                .border_t_1()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(Icon::from(IconName::Server).small())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(session.address.clone()),
+                )
+                .children(
+                    (session.page == Page::Dashboard && !offline)
+                        .then(|| Dashboard::interval_control(&session.dashboard, cx)),
+                );
+        }
+        let tab = |page, id: &'static str, label: &'static str, icon: IconName| {
+            Button::new(id)
+                .small()
+                .h(px(32.))
+                .px_3()
+                .rounded(px(8.))
+                .icon(Icon::from(icon))
+                .label(label)
+                .with_variant(nav_variant(session.page == page, cx))
+        };
+        bar.border_b_1()
+            .bg(cx.theme().group_box.opacity(0.62))
+            .child(brand_mark(28., cx))
+            .child(div().text_sm().font_semibold().child("RemoteHelper"))
+            .child(div().mx_2().w(px(1.)).h(px(18.)).bg(cx.theme().border))
+            .child(
+                tab(Page::Dashboard, "dashboard", "监控", IconName::Activity)
+                    .on_click(window.listener_for(&owner, RemoteHelper::show_dashboard)),
+            )
+            .children((!offline).then(|| {
+                tab(Page::Services, "services", "服务", IconName::Boxes)
+                    .on_click(window.listener_for(&owner, RemoteHelper::show_services))
+            }))
+            .child(
+                tab(Page::Settings, "settings", "设置", IconName::Settings)
+                    .on_click(window.listener_for(&owner, RemoteHelper::show_settings)),
+            )
+            .child(div().flex_1())
+            .when(offline, |bar| {
+                bar.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("离线历史"),
+                )
+            })
+            .when(!offline, |bar| bar.child(session.connection_status.clone()))
+            .child(
+                Button::new("leave-session")
+                    .label(if offline {
+                        "返回登录"
+                    } else {
+                        "切换主机"
+                    })
+                    .icon(Icon::from(if offline {
+                        IconName::ArrowLeft
+                    } else {
+                        IconName::ArrowRightLeft
+                    }))
+                    .ghost()
+                    .small()
+                    .on_click(window.listener_for(&owner, RemoteHelper::leave_session)),
+            )
+    }
+}
+
 impl Render for RemoteHelper {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = match &self.session {
@@ -566,13 +651,14 @@ impl Render for RemoteHelper {
                 .size_full()
                 .child(
                     h_flex()
-                        .h(px(40.))
+                        .h(px(48.))
                         .px_3()
                         .flex_shrink_0()
                         .border_b_1()
                         .border_color(cx.theme().border)
                         .child(
                             Button::new("settings-return-login")
+                                .icon(Icon::from(IconName::ArrowLeft))
                                 .label("返回登录")
                                 .ghost()
                                 .small()
@@ -590,7 +676,8 @@ impl Render for RemoteHelper {
                 .child(
                     v_flex()
                         .px_4()
-                        .pb_3()
+                        .pb_4()
+                        .items_center()
                         .gap_1()
                         .max_h(px(170.))
                         .id("offline-history-list")
@@ -600,6 +687,7 @@ impl Render for RemoteHelper {
                                 .gap_2()
                                 .child(
                                     Button::new("offline-history")
+                                        .icon(Icon::from(IconName::Archive))
                                         .label(if self.opening_offline {
                                             "正在读取缓存…"
                                         } else {
@@ -611,6 +699,7 @@ impl Render for RemoteHelper {
                                 )
                                 .child(
                                     Button::new("login-settings")
+                                        .icon(Icon::from(IconName::Settings))
                                         .label("设置")
                                         .ghost()
                                         .small()
@@ -648,94 +737,26 @@ impl Render for RemoteHelper {
                 )
                 .into_any_element(),
             Some(session) => {
-                let dashboard = session.page == Page::Dashboard;
-                let border = cx.theme().border;
-                let muted = cx.theme().muted_foreground;
-                let toolbar = h_flex()
-                    .h(px(40.))
-                    .px_3()
-                    .gap_2()
-                    .flex_shrink_0()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(page_tab(
-                        dashboard,
-                        Button::new("dashboard")
-                            .label("监控")
-                            .ghost()
-                            .small()
-                            .on_click(cx.listener(Self::show_dashboard)),
-                        cx,
-                    ))
-                    .children(session.offline.is_none().then(|| {
-                        page_tab(
-                            session.page == Page::Services,
-                            Button::new("services")
-                                .label("服务")
-                                .ghost()
-                                .small()
-                                .on_click(cx.listener(Self::show_services)),
-                            cx,
-                        )
-                    }))
-                    .child(page_tab(
-                        session.page == Page::Settings,
-                        Button::new("settings")
-                            .label("设置")
-                            .ghost()
-                            .small()
-                            .on_click(cx.listener(Self::show_settings)),
-                        cx,
-                    ))
-                    .child(div().flex_1())
-                    .child(session.connection_status.clone())
-                    .child(
-                        Button::new("leave-session")
-                            .label(if session.offline.is_some() {
-                                "返回登录"
-                            } else {
-                                "切换主机"
-                            })
-                            .ghost()
-                            .small()
-                            .on_click(cx.listener(Self::leave_session)),
-                    );
-                let footer = h_flex()
-                    .h(px(28.))
-                    .px_4()
-                    .gap_2()
-                    .flex_shrink_0()
-                    .border_t_1()
-                    .border_color(border)
-                    .text_xs()
-                    .text_color(muted)
-                    .child(Icon::from(IconName::Server).small())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(session.address.clone()),
-                    )
-                    .children(
-                        (dashboard && session.offline.is_none())
-                            .then(|| Dashboard::interval_control(&session.dashboard, cx)),
-                    );
-
+                let bar = |height| {
+                    StyleRefinement::default()
+                        .w_full()
+                        .h(px(height))
+                        .flex_shrink_0()
+                };
                 let page = match session.page {
                     Page::Dashboard => session.dashboard.clone().into_any_element(),
-                    Page::Services => session.services.clone().into_any_element(),
+                    Page::Services => session.services.clone().unwrap().into_any_element(),
                     Page::Settings => self.settings.clone().into_any_element(),
                 };
                 let content = v_flex()
                     .size_full()
-                    .child(toolbar)
+                    .child(session.toolbar.clone().cached(bar(52.)))
                     .child(div().min_h_0().w_full().flex_1().child(slide_in(
                         page,
                         self.slide.filter(|slide| !slide.whole_view),
                         cx,
                     )))
-                    .child(footer)
+                    .child(session.footer.clone().cached(bar(32.)))
                     .into_any_element();
                 slide_in(content, self.slide.filter(|slide| slide.whole_view), cx)
             }

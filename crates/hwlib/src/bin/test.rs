@@ -1,7 +1,6 @@
 use hwlib::sensors::SensorHub;
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let mut sensor_hub = SensorHub::new();
     hwlib::driver::init_driver().unwrap();
     sensor_hub.set_pawn_manager(
@@ -17,7 +16,7 @@ async fn main() {
     }
 
     loop {
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        std::thread::sleep(std::time::Duration::from_secs(1));
         match sensor_hub.read_all() {
             Ok((cpu_sensors, mb_sensors)) => {
                 println!("CPU 传感器数据:");

@@ -1,8 +1,10 @@
+use crate::preferences::{load_settings, save_settings};
 use crate::shell::RemoteHelper;
 use crate::ui::{brand_mark, panel};
+use gpui_kit::assets::IconName;
 use gpui_kit::base::{Disableable, StyledExt};
 use gpui_kit::component::{
-    ActiveTheme, Sizable,
+    ActiveTheme, Icon, Sizable,
     button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputContentType, InputEvent, InputState},
@@ -10,7 +12,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, sync::atomic::Ordering, time::Duration};
+use std::path::PathBuf;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -28,42 +30,7 @@ impl Default for LoginSettings {
     }
 }
 
-impl LoginSettings {
-    fn path() -> Option<PathBuf> {
-        Some(
-            dirs::config_dir()?
-                .join("remotehelper")
-                .join("login_data.json"),
-        )
-    }
-
-    fn load() -> Self {
-        Self::path()
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .and_then(|json| serde_json::from_str(&json).ok())
-            .unwrap_or_default()
-    }
-
-    async fn save(&self) -> Result<(), String> {
-        let Some(path) = Self::path() else {
-            return Ok(());
-        };
-        let dir = path.parent().expect("login settings directory");
-        let json = serde_json::to_vec(self).map_err(|error| error.to_string())?;
-        tokio::fs::create_dir_all(dir)
-            .await
-            .map_err(|error| error.to_string())?;
-        let tmp = path.with_extension("json.tmp");
-        tokio::fs::write(&tmp, json)
-            .await
-            .map_err(|error| error.to_string())?;
-        tokio::fs::rename(tmp, path)
-            .await
-            .map_err(|error| error.to_string())
-    }
-}
-
-const CONNECTION_TIMEOUT: Duration = Duration::from_secs(15);
+const LOGIN_SETTINGS: &str = "login_data.json";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct IdentityPrompt {
@@ -75,7 +42,6 @@ struct IdentityPrompt {
 
 #[derive(Debug, PartialEq, Eq)]
 enum LoginTrust {
-    Legacy,
     Pinned(String),
     Confirm(String),
     Rebind {
@@ -103,7 +69,7 @@ pub(crate) struct Login {
 
 impl Login {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<RemoteHelper>) -> Self {
-        let settings = LoginSettings::load();
+        let settings: LoginSettings = load_settings(LOGIN_SETTINGS);
         let address = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("host:port")
@@ -122,7 +88,7 @@ impl Login {
             }
         });
         let key_path = settings.key_path.filter(|path| path.is_file()).or_else(|| {
-            let path = dirs::home_dir()?.join("id_ed25519.json");
+            let path = std::env::home_dir()?.join(common::keys::KEY_FILE_NAME);
             path.is_file().then_some(path)
         });
         Self {
@@ -283,24 +249,20 @@ impl RemoteHelper {
                 }
                 match result {
                     Ok(LoginResult::Review(prompt)) => view.login.identity_prompt = Some(prompt),
-                    Ok(LoginResult::Connected(connection)) => {
-                        if let Err(error) = connection.install(&address) {
-                            return view.notices.error(error, cx);
-                        }
+                    Ok(LoginResult::Connected(client)) => {
                         for input in [&view.login.password, &view.login.deployment_pin] {
                             input.update(cx, |input, cx| input.set_value("", window, cx));
                         }
-                        view.open_session(address, window, cx);
-                        let task = view.runtime.spawn(async move { settings.save().await });
+                        view.open_session(client, window, cx);
+                        let task = view
+                            .runtime
+                            .spawn_blocking(move || save_settings(LOGIN_SETTINGS, &settings));
                         let notices = view.notices;
                         cx.spawn(async move |_, cx| {
-                            let result = task
-                                .await
-                                .map_err(|error| error.to_string())
-                                .and_then(|result| result);
+                            let result = task.await.map_err(std::io::Error::other).flatten();
                             if let Err(error) = result {
                                 tracing::warn!(%error, "无法保存登录设置");
-                                _ = cx.update(|cx| {
+                                cx.update(|cx| {
                                     notices
                                         .warning(format!("已连接，无法保存登录设置：{error}"), cx)
                                 });
@@ -415,14 +377,20 @@ impl RemoteHelper {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "未选择文件".to_string());
         let muted = cx.theme().muted_foreground;
-        let stroke = cx.theme().border;
 
         let actions = h_flex().gap_2().child(
             Button::new("login")
                 .primary()
                 .flex_1()
                 .disabled(disabled)
-                .label(if pending { "正在连接…" } else { "连接" })
+                .h(px(38.))
+                .rounded(px(8.))
+                .loading(pending)
+                .label(if pending {
+                    "正在连接…"
+                } else {
+                    "连接主机"
+                })
                 .on_click(cx.listener(|view, _, window, cx| view.start_login(window, cx))),
         );
         #[cfg(debug_assertions)]
@@ -438,47 +406,47 @@ impl RemoteHelper {
                     {
                         return;
                     }
-                    client::MOCK_MODE.store(true, Ordering::Relaxed);
-                    view.open_session("模拟数据".to_string(), window, cx);
+                    view.open_session(client::Client::mock(), window, cx);
                 })),
         );
 
         let card = panel(cx)
-            .w(px(492.))
+            .w(px(480.))
             .max_w_full()
-            .rounded(px(12.))
+            .rounded(px(16.))
+            .shadow_sm()
+            .flex_shrink_0()
             .p_7()
             .gap_6()
             .child(
-                h_flex().gap_4().child(brand_mark(cx)).child(
+                h_flex().gap_3().child(brand_mark(46., cx)).child(
                     v_flex()
                         .gap_1()
                         .child(
                             div()
-                                .text_size(px(24.))
+                                .text_size(px(22.))
                                 .font_semibold()
                                 .child("RemoteHelper"),
                         )
-                        .child(div().text_sm().text_color(muted).child("连接远程服务器")),
+                        .child(div().text_sm().text_color(muted).child("连接远程主机")),
                 ),
             )
             .children(login.identity_prompt.is_none().then(|| {
                 v_flex()
-                    .border_t_1()
-                    .border_color(stroke)
+                    .gap_3()
                     .child(login_row(
                         "服务器地址",
-                        Input::new(&login.address)
-                            .appearance(false)
-                            .disabled(disabled),
-                        stroke,
+                        Input::new(&login.address).disabled(disabled),
                     ))
                     .child(login_row(
                         "密钥文件",
                         h_flex()
                             .w_full()
-                            .h_full()
+                            .h(px(34.))
                             .gap_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(cx.theme().input)
                             .min_w_0()
                             .px_2()
                             .justify_between()
@@ -494,28 +462,23 @@ impl RemoteHelper {
                                 Button::new("select-key")
                                     .small()
                                     .ghost()
+                                    .icon(Icon::from(IconName::FolderOpen))
                                     .flex_shrink_0()
                                     .label("选择文件")
-                                    .tooltip("主目录中的 id_ed25519.json 会自动加载")
+                                    .tooltip("自动加载主目录中的 remotehelper-key.json")
                                     .disabled(disabled)
                                     .on_click(cx.listener(Self::choose_key)),
                             ),
-                        stroke,
                     ))
                     .child(login_row(
                         "密钥密码",
                         Input::new(&login.password)
-                            .appearance(false)
                             .content_type(InputContentType::Password)
                             .disabled(disabled),
-                        stroke,
                     ))
                     .child(login_row(
                         "部署指纹",
-                        Input::new(&login.deployment_pin)
-                            .appearance(false)
-                            .disabled(disabled),
-                        stroke,
+                        Input::new(&login.deployment_pin).disabled(disabled),
                     ))
             }))
             .children(
@@ -526,38 +489,36 @@ impl RemoteHelper {
             )
             .children(login.identity_prompt.is_none().then_some(actions));
 
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .p_6()
-            .child(card)
+        // 身份变更提示和离线列表展开时，允许小窗口滚动到完整指纹和确认按钮。
+        div().size_full().child(
+            div()
+                .id("login-scroll")
+                .size_full()
+                .overflow_y_scroll()
+                .child(
+                    v_flex()
+                        .min_h_full()
+                        .items_center()
+                        .justify_center()
+                        .p_4()
+                        .child(card),
+                ),
+        )
     }
 }
 
-fn login_row(label: &'static str, input: impl IntoElement, stroke: Hsla) -> Div {
+fn login_row(label: &'static str, input: impl IntoElement) -> Div {
     h_flex()
-        .h(px(48.))
-        .border_b_1()
-        .border_color(stroke)
+        .min_h(px(36.))
         .child(
             div()
-                .w(px(90.))
+                .w(px(84.))
                 .flex_shrink_0()
                 .text_sm()
                 .font_medium()
                 .child(label),
         )
-        .child(
-            div()
-                .min_w_0()
-                .h_full()
-                .flex_1()
-                .flex()
-                .items_center()
-                .child(input),
-        )
+        .child(div().min_w_0().flex_1().child(input))
 }
 
 fn fingerprint_row(label: &'static str, fingerprint: &str) -> Div {
@@ -582,15 +543,8 @@ fn login_step(
     address: &str,
     pinned: Option<String>,
     deployment_pin: Option<&str>,
-    signed_fingerprint: Option<String>,
+    fingerprint: String,
 ) -> Result<LoginStep, String> {
-    let Some(fingerprint) = signed_fingerprint else {
-        return if pinned.is_none() && deployment_pin.is_none() {
-            Ok(LoginStep::Connect(LoginTrust::Legacy))
-        } else {
-            Err("此地址要求验证服务器身份，但服务端未提供签名，无法连接。".into())
-        };
-    };
     if deployment_pin.is_some_and(|pin| pin != fingerprint) {
         return Err("服务器指纹与部署指纹不符。请向部署方核对，无法连接。".into());
     }
@@ -610,33 +564,9 @@ fn login_step(
     }
 }
 
-struct AuthenticatedLogin {
-    connection: client::EncryptedConnection,
-    signing_key: client::SigningKey,
-    public_key: String,
-}
-
-impl AuthenticatedLogin {
-    fn install(self, address: &str) -> Result<(), String> {
-        // 按重连顺序获取所有锁；获取失败时不提交部分登录状态。
-        let mut connection = client::CONNECTION
-            .try_lock()
-            .map_err(|_| "连接状态暂时不可用，请重试")?;
-        let mut signing_key = client::SIGNING_KEY.lock().map_err(|_| "无法更新签名密钥")?;
-        let mut server_address = client::SERVER_ADDRESS
-            .lock()
-            .map_err(|_| "无法更新服务器地址")?;
-        *signing_key = Some((self.signing_key, self.public_key));
-        *server_address = address.to_owned();
-        *connection = Some(self.connection);
-        client::MOCK_MODE.store(false, Ordering::Relaxed);
-        Ok(())
-    }
-}
-
 enum LoginResult {
     Review(IdentityPrompt),
-    Connected(AuthenticatedLogin),
+    Connected(client::Client),
 }
 
 async fn attempt_login(
@@ -651,19 +581,14 @@ async fn attempt_login(
         None => {
             let pinned = client::load_server_pin(address)
                 .map_err(|error| format!("无法读取服务器身份记录：{error}"))?;
-            let probe = tokio::time::timeout(CONNECTION_TIMEOUT, client::probe_server(address))
+            let identity = client::probe_server(address)
                 .await
-                .map_err(|_| "探测服务器身份超时".to_string())?
                 .map_err(|error| format!("无法验证服务器身份：{error}"))?;
-            let signed_fingerprint = match probe {
-                client::ServerProbe::History(identity) => Some(identity.fingerprint),
-                client::ServerProbe::Legacy => None,
-            };
             match login_step(
                 address,
                 pinned,
                 deployment_pin.as_deref(),
-                signed_fingerprint,
+                identity.fingerprint,
             )? {
                 LoginStep::Review(prompt) => return Ok(LoginResult::Review(prompt)),
                 LoginStep::Connect(trust) => trust,
@@ -671,57 +596,45 @@ async fn attempt_login(
         }
     };
     let key_path = settings.key_path.ok_or("请选择密钥文件")?;
-    let content = tokio::fs::read_to_string(key_path)
-        .await
-        .map_err(|error| format!("无法读取密钥文件：{error}"))?;
-    let key: common::keys::KeyFile =
-        serde_json::from_str(&content).map_err(|error| format!("密钥文件格式错误：{error}"))?;
-    let signing_key = common::keys::decrypt_private_key(&key, &password)?;
-    let public_key = key.pub_key;
-
-    let confirming = matches!(&trust, LoginTrust::Confirm(_) | LoginTrust::Rebind { .. });
-    let connection = tokio::time::timeout(CONNECTION_TIMEOUT, async {
-        match trust {
-            LoginTrust::Legacy => {
-                client::connect_with_pin(address, None, &signing_key, &public_key).await
-            }
-            LoginTrust::Pinned(fingerprint) => {
-                client::connect_with_pin(address, Some(&fingerprint), &signing_key, &public_key)
-                    .await
-            }
-            LoginTrust::Confirm(fingerprint) => {
-                client::confirm_server_identity(address, &fingerprint, &signing_key, &public_key)
-                    .await
-            }
-            LoginTrust::Rebind {
-                previous,
-                fingerprint,
-            } => {
-                client::rebind_server_identity(
-                    address,
-                    &previous,
-                    &fingerprint,
-                    &signing_key,
-                    &public_key,
-                )
-                .await
-            }
-        }
+    let (signing_key, public_key) = tokio::task::spawn_blocking(move || {
+        let content =
+            std::fs::read(key_path).map_err(|error| format!("无法读取密钥文件：{error}"))?;
+        let key: common::keys::KeyFile = serde_json::from_slice(&content)
+            .map_err(|error| format!("密钥文件格式错误：{error}"))?;
+        let signing_key = common::keys::decrypt_private_key(&key, &password)?;
+        Ok::<_, String>((signing_key, key.pub_key))
     })
     .await
-    .unwrap_or_else(|_| Err("连接超时".to_string()))
-    .map_err(|error| {
-        if confirming {
-            format!("未能完成身份确认和登录，请重新连接并核对完整指纹：{error}")
-        } else {
-            format!("连接失败，请重新连接并核对服务器身份：{error}")
+    .map_err(|error| error.to_string())??;
+
+    let connection = match trust {
+        LoginTrust::Pinned(fingerprint) => {
+            client::connect_verified(address, &fingerprint, &signing_key, &public_key).await
         }
-    })?;
-    Ok(LoginResult::Connected(AuthenticatedLogin {
+        LoginTrust::Confirm(fingerprint) => {
+            client::confirm_server_identity(address, &fingerprint, &signing_key, &public_key).await
+        }
+        LoginTrust::Rebind {
+            previous,
+            fingerprint,
+        } => {
+            client::rebind_server_identity(
+                address,
+                &previous,
+                &fingerprint,
+                &signing_key,
+                &public_key,
+            )
+            .await
+        }
+    }
+    .map_err(|error| format!("连接失败：{error}"))?;
+    Ok(LoginResult::Connected(client::Client::new(
+        settings.server_address,
         connection,
         signing_key,
         public_key,
-    }))
+    )))
 }
 
 #[cfg(test)]
@@ -735,7 +648,7 @@ mod tests {
     #[test]
     fn first_use_displays_complete_fingerprint() {
         assert_eq!(
-            login_step(ADDRESS, None, None, Some(NEW.into())).unwrap(),
+            login_step(ADDRESS, None, None, NEW.into()).unwrap(),
             LoginStep::Review(IdentityPrompt {
                 address: ADDRESS.into(),
                 fingerprint: NEW.into(),
@@ -749,7 +662,7 @@ mod tests {
     fn changed_identity_always_requires_explicit_rebind() {
         for deployment_pin in [None, Some(NEW)] {
             assert_eq!(
-                login_step(ADDRESS, Some(OLD.into()), deployment_pin, Some(NEW.into())).unwrap(),
+                login_step(ADDRESS, Some(OLD.into()), deployment_pin, NEW.into()).unwrap(),
                 LoginStep::Review(IdentityPrompt {
                     address: ADDRESS.into(),
                     fingerprint: NEW.into(),
@@ -763,25 +676,15 @@ mod tests {
     #[test]
     fn pinned_and_deployment_fingerprints_take_distinct_paths() {
         assert_eq!(
-            login_step(ADDRESS, Some(NEW.into()), None, Some(NEW.into())).unwrap(),
+            login_step(ADDRESS, Some(NEW.into()), None, NEW.into()).unwrap(),
             LoginStep::Connect(LoginTrust::Pinned(NEW.into()))
         );
         assert_eq!(
-            login_step(ADDRESS, None, Some(NEW), Some(NEW.into())).unwrap(),
+            login_step(ADDRESS, None, Some(NEW), NEW.into()).unwrap(),
             LoginStep::Connect(LoginTrust::Confirm(NEW.into()))
         );
-        assert!(login_step(ADDRESS, None, Some(OLD), Some(NEW.into())).is_err());
-        assert!(login_step(ADDRESS, Some(OLD.into()), Some(OLD), Some(NEW.into())).is_err());
-    }
-
-    #[test]
-    fn legacy_requires_that_no_fingerprint_is_expected() {
-        assert_eq!(
-            login_step(ADDRESS, None, None, None).unwrap(),
-            LoginStep::Connect(LoginTrust::Legacy)
-        );
-        assert!(login_step(ADDRESS, Some(OLD.into()), None, None).is_err());
-        assert!(login_step(ADDRESS, None, Some(OLD), None).is_err());
+        assert!(login_step(ADDRESS, None, Some(OLD), NEW.into()).is_err());
+        assert!(login_step(ADDRESS, Some(OLD.into()), Some(OLD), NEW.into()).is_err());
     }
 
     #[test]

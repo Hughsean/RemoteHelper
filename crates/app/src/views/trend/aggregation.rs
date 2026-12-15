@@ -1,9 +1,6 @@
 //! 根据可视范围和图宽选择时间桶，绘图与悬停共用有效区间的时间加权均值。
 
-use super::{
-    Sample,
-    step::{MeanCoverage, PlotPoint, StepReading, StepRun},
-};
+use super::step::{MeanCoverage, PlotPoint, StepReading, StepRun};
 
 const DAY_MS: u64 = 86_400_000;
 const BUCKET_SIZES: [u64; 19] = [
@@ -117,42 +114,6 @@ pub(super) fn covered_runs(
     runs
 }
 
-/// 旧实时采样不含周期或持久化缺口，只能持有到相邻采样，尾点不向未来延伸。
-pub(super) fn runs<'a>(
-    samples: impl IntoIterator<Item = &'a Sample>,
-    series: usize,
-    bucket: u64,
-) -> Vec<StepRun> {
-    let mut samples = samples
-        .into_iter()
-        .filter_map(|sample| i64::try_from(sample.at).ok().map(|at| (at, sample)))
-        .peekable();
-    let mut terminal = None;
-    let intervals = std::iter::from_fn(|| {
-        while let Some((at, sample)) = samples.next() {
-            let Some(value) = sample.values[series].filter(|value| value.is_finite()) else {
-                continue;
-            };
-            let Some(&(to, _)) = samples.peek() else {
-                terminal = Some(PlotPoint::raw(at, value));
-                return None;
-            };
-            return Some(ValidInterval {
-                from: at,
-                to,
-                value,
-                break_before: false,
-            });
-        }
-        None
-    });
-    let mut runs = covered_runs(intervals, bucket);
-    if let Some(point) = terminal {
-        StepRun::include_terminal(&mut runs, point);
-    }
-    runs
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,41 +219,5 @@ mod tests {
         assert_eq!(StepRun::reading_at(&runs, -550.), mean(1., 500, 100));
         assert_eq!(StepRun::reading_at(&runs, -500.), mean(0.5, 500, 500));
         assert_eq!(StepRun::reading_at(&runs, 0.), mean(0., 500, 250));
-    }
-
-    #[test]
-    fn legacy_samples_are_weighted_and_sensor_gaps_only_affect_their_channel() {
-        let samples = [
-            (1_700, Some(0.25)),
-            (1_800, Some(0.75)),
-            (2_300, Some(1.)),
-            (2_500, None),
-            (2_600, Some(0.25)),
-            (2_800, Some(0.5)),
-        ]
-        .map(|(at, value)| Sample {
-            at,
-            values: [value, Some(0.5), None],
-        });
-        let averaged = runs(&samples, 0, 1_000);
-        let read = |at| StepRun::reading_at(&averaged, at);
-        assert_eq!(read(1_700.), mean(7. / 12., 1_000, 300));
-        assert_eq!(read(2_000.), mean(0.85, 1_000, 500));
-        assert_eq!(read(2_500.), None);
-        assert_eq!(read(2_599.5), None);
-        assert_eq!(read(2_600.), mean(0.25, 1_000, 200));
-        assert_eq!(read(2_800.), mean(0.25, 1_000, 200));
-        assert_eq!(read(2_800.1), None);
-        assert_eq!(
-            StepRun::reading_at(&runs(&samples, 1, RAW), 2_500.).map(|reading| reading.value),
-            Some(0.5)
-        );
-
-        let raw = runs(&samples, 0, RAW);
-        let value = |at| StepRun::reading_at(&raw, at).map(|reading| reading.value);
-        assert_eq!(value(1_700.), Some(0.25));
-        assert_eq!(value(1_800.), Some(0.75));
-        assert_eq!(value(2_800.), Some(0.5));
-        assert_eq!(value(2_801.), None);
     }
 }

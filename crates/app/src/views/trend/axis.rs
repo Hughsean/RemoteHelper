@@ -15,7 +15,7 @@ fn percent_top(peak: Option<f32>) -> u32 {
 fn marks(top: u32) -> impl Iterator<Item = f32> {
     let rows = [4, 5, 3]
         .into_iter()
-        .find(|rows| top % rows == 0)
+        .find(|rows| top.is_multiple_of(*rows))
         .unwrap_or(4);
     (0..=rows)
         .rev()

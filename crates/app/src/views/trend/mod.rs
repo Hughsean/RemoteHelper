@@ -15,10 +15,11 @@ mod viewport;
 
 use self::navigator::{Brush, NavigatorExtent};
 pub(super) use self::overview::{Overview, OverviewPlan};
+pub(crate) use self::playback::LivePoint;
 pub(super) use self::playback::Playback;
-use self::playback::{Band, LivePoint, Mark};
-use self::step::{StepReading, StepRun, paint_steps, value_y};
-use self::viewport::{FAST, SLOW, Viewport, date_time, tick_label, tick_times};
+use self::playback::{Band, Mark};
+use self::step::{StepReading, StepSeries, paint_steps, value_y};
+use self::viewport::{FAST, SLOW, TickLabels, Viewport, date_time};
 use client::history::HistoryQuery;
 use common::{SystemInfo, history_api::TimeRange};
 use gpui_kit::base::StyledExt;
@@ -50,12 +51,6 @@ const PAN_PIXELS_PER_WINDOW: f64 = 600.;
 const MAX_SAMPLES: usize = 200_000;
 
 #[derive(Clone, Copy)]
-struct Sample {
-    at: u64,
-    values: [Option<f32>; 3],
-}
-
-#[derive(Clone, Copy)]
 struct Timeline {
     from: f64,
     to: f64,
@@ -83,7 +78,7 @@ impl Timeline {
         }
     }
 
-    fn advance(self, target: u64, now: Instant, interval: Duration) -> Self {
+    fn advance(self, target: i64, now: Instant, interval: Duration) -> Self {
         Self {
             from: self.at(now),
             to: target as f64,
@@ -101,21 +96,47 @@ struct Built {
     bucket: u64,
 }
 
+/// 同一 epoch 内时间戳有序。环形缓冲区的两个物理切片分别处理，避免移动采样。
+fn live_segments(live: &VecDeque<LivePoint>) -> impl Iterator<Item = &[LivePoint]> {
+    let (head, tail) = live.as_slices();
+    [head, tail].into_iter().flat_map(|mut points| {
+        std::iter::from_fn(move || {
+            let first = points.first()?;
+            let len = if points.last()?.epoch == first.epoch {
+                points.len()
+            } else {
+                points.partition_point(|point| point.epoch == first.epoch)
+            };
+            let (segment, rest) = points.split_at(len);
+            points = rest;
+            Some(segment)
+        })
+    })
+}
+
+fn visible_live_count(live: &VecDeque<LivePoint>, range: TimeRange) -> usize {
+    live_segments(live)
+        .map(|segment| {
+            let first = segment.partition_point(|point| point.at < range.from);
+            segment[first..].partition_point(|point| point.at < range.to)
+        })
+        .sum()
+}
+
 pub(crate) struct TrendPlot {
-    // 保留预览和无采样身份的旧服务端入口。
-    history: VecDeque<Sample>,
     live: VecDeque<LivePoint>,
-    live_epoch: u64,
     live_extent: Option<(i64, i64)>,
     stored: Option<Playback>,
     stored_anchor: Option<i64>,
     bands: Rc<[Band]>,
     marks: Rc<[Mark]>,
     axis: axis::PercentAxis,
-    steps: Rc<[Vec<StepRun>; 3]>,
+    ticks: TickLabels,
+    steps: Rc<[StepSeries; 3]>,
     /// 进度条上整段历史的概览。
-    nav_runs: Option<(usize, Rc<[StepRun]>)>,
+    nav_runs: Option<(usize, Rc<StepSeries>)>,
     nav_history: Option<Arc<Overview>>,
+    nav_cache: overview::NavigatorCache,
     timeline: Option<Timeline>,
     view: Viewport,
     interval_ms: Option<u64>,
@@ -133,18 +154,18 @@ pub(crate) struct TrendPlot {
 impl TrendPlot {
     pub(crate) fn new(_: &mut Context<Self>) -> Self {
         Self {
-            history: VecDeque::new(),
             live: VecDeque::new(),
-            live_epoch: 0,
             live_extent: None,
             stored: None,
             stored_anchor: None,
             bands: Rc::from([]),
             marks: Rc::from([]),
             axis: Default::default(),
+            ticks: TickLabels::default(),
             steps: Default::default(),
             nav_runs: None,
             nav_history: None,
+            nav_cache: Default::default(),
             timeline: None,
             view: Viewport::default(),
             interval_ms: Some(1000),
@@ -159,143 +180,89 @@ impl TrendPlot {
         }
     }
 
-    pub(crate) fn record(&mut self, at: u64, values: [Option<f32>; 3], cx: &mut Context<Self>) {
-        let Some(interval_ms) = self.interval_ms else {
-            return;
-        };
-        let now = Instant::now();
-        if let Some(last) = self.history.back() {
-            if last.at > at {
-                // 服务端重启后时间戳会回退，历史和视口一起重置。
-                self.history.clear();
-                self.timeline = None;
-                self.view = Viewport::default();
-                self.nav_extent = NavigatorExtent::default();
-                self.drag = None;
-                self.nav_cursor = CursorStyle::PointingHand;
-            } else if last.at == at {
-                self.history.pop_back();
-            }
-        }
-        self.history.push_back(Sample {
-            at,
-            values: values.map(|value| {
-                value
-                    .filter(|value| value.is_finite())
-                    .map(|value| value.clamp(0., 100.) / 100.)
-            }),
-        });
-        while self.history.len() > MAX_SAMPLES {
-            self.history.pop_front();
-        }
-        self.built = None;
-        self.nav_runs = None;
-        self.timeline = Some(match self.timeline {
-            Some(timeline) if timeline.to < at as f64 => {
-                // 留一点播放缓冲，吸收采样与网络抖动。
-                timeline.advance(at, now, Duration::from_millis(interval_ms + 100))
-            }
-            Some(timeline) => timeline,
-            None => Timeline::resting(at as f64, now),
-        });
-        cx.notify();
-    }
-
     pub(crate) fn record_live(
         &mut self,
         info: &SystemInfo,
         values: [Option<f32>; 3],
         cx: &mut Context<Self>,
     ) {
-        let Some(interval) = self.interval_ms else {
-            return;
-        };
-        if info.sample_identity.is_none()
-            && self.live.is_empty()
-            && self
-                .stored
-                .as_ref()
-                .is_none_or(|stored| stored.extent.is_none())
-        {
-            self.record(info.timestamp, values, cx);
-            return;
-        }
         let Ok(at) = i64::try_from(info.timestamp) else {
             return;
         };
-        let period = info
-            .period_ms
-            .map(i64::from)
-            .filter(|&period| period > 0)
-            .unwrap_or_else(|| i64::try_from(interval).unwrap_or(i64::MAX).clamp(1, 60_000));
-        let previous = self.live.back();
-        if previous.is_some_and(|point| match (point.identity, info.sample_identity) {
-            (Some(old), Some(new)) => {
-                old.session_id == new.session_id && old.sample_seq >= new.sample_seq
+        self.extend_live(
+            [LivePoint::new(
+                at,
+                info.sample_identity,
+                info.period_ms,
+                values,
+            )],
+            cx,
+        );
+    }
+
+    /// 一批样本只更新一次时钟、视口和绘图缓存。
+    pub(crate) fn extend_live(
+        &mut self,
+        points: impl IntoIterator<Item = LivePoint>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(interval) = self.interval_ms else {
+            return;
+        };
+        let old_len = self.live.len();
+        let previous = self.live.back().copied();
+        for point in points {
+            if point.append_to(&mut self.live) {
+                let at = point.at;
+                self.live_extent = Some(
+                    self.live_extent
+                        .map_or((at, at), |(first, last)| (first.min(at), last.max(at))),
+                );
             }
-            (None, None) => point.at == at,
-            _ => false,
-        }) {
+        }
+        if self.live.len() == old_len {
             return;
         }
-        let rollback = previous.is_some_and(|point| point.at > at);
-        let cut = rollback
-            || previous.is_some_and(|point| {
-                point.identity.map(|id| id.session_id)
-                    != info.sample_identity.map(|id| id.session_id)
-            });
-        if cut {
-            self.live_epoch = self.live_epoch.saturating_add(1);
+        let evicted = self.live.len() > MAX_SAMPLES;
+        if evicted {
+            self.live.drain(..self.live.len() - MAX_SAMPLES);
+            self.live_extent = live_segments(&self.live)
+                .map(|segment| (segment[0].at, segment[segment.len() - 1].at))
+                .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)));
         }
-        self.live.push_back(LivePoint {
-            at,
-            period,
-            identity: info.sample_identity,
-            values: values.map(|value| {
-                value
-                    .filter(|v| v.is_finite())
-                    .map(|v| v.clamp(0., 100.) / 100.)
-            }),
-            epoch: self.live_epoch,
-            rollback,
-        });
-        if self.live.len() > MAX_SAMPLES {
-            self.live.pop_front();
-            self.live_extent =
-                self.live
-                    .iter()
-                    .map(|point| point.at)
-                    .fold(None::<(i64, i64)>, |extent, at| {
-                        Some(extent.map_or((at, at), |(first, last)| (first.min(at), last.max(at))))
-                    });
-        } else {
-            self.live_extent = Some(
-                self.live_extent
-                    .map_or((at, at), |(first, last)| (first.min(at), last.max(at))),
-            );
-        }
+        let latest = self.live.back().unwrap();
         let now = Instant::now();
         self.timeline = Some(match self.timeline {
-            Some(timeline) if !rollback && timeline.to <= at as f64 => timeline.advance(
-                info.timestamp,
-                now,
-                Duration::from_millis(interval.saturating_add(100)),
-            ),
-            _ => Timeline::resting(at as f64, now),
+            Some(timeline) if !latest.rollback && timeline.to <= latest.at as f64 => timeline
+                .advance(
+                    latest.at,
+                    now,
+                    Duration::from_millis(interval.saturating_add(100)),
+                ),
+            _ => Timeline::resting(latest.at as f64, now),
         });
-        self.invalidate();
+        // 上一个阶梯的终点会被新采样修正。两者都在构建区间右侧时可复用定格的主图。
+        if evicted
+            || !self.built.is_some_and(|built| {
+                previous.is_some_and(|old| old.epoch == latest.epoch && old.at as f64 >= built.end)
+            })
+        {
+            self.built = None;
+        }
+        self.nav_runs = None;
         self.update_extent(self.clock(now, cx.reduce_motion()));
         cx.notify();
     }
 
     /// 清除持久化历史时保留实时样本。
     pub(crate) fn set_history(&mut self, query: HistoryQuery, cx: &mut Context<Self>) {
-        self.nav_history = None;
+        self.set_overview(None, cx);
         self.set_prepared_history(Playback::new(query, self.history_range()), cx);
     }
 
     pub(super) fn set_overview(&mut self, overview: Option<Arc<Overview>>, cx: &mut Context<Self>) {
         self.nav_history = overview;
+        self.nav_cache = Default::default();
         self.nav_runs = None;
         cx.notify();
     }
@@ -311,8 +278,12 @@ impl TrendPlot {
                 })
             })
             .or_else(|| stored.extent.map(|extent| extent.to));
+        let old_span = self.data_span();
         self.stored = Some(stored);
-        self.invalidate();
+        self.built = None;
+        if self.data_span() != old_span {
+            self.nav_runs = None;
+        }
         self.update_extent(self.clock(Instant::now(), cx.reduce_motion()));
         cx.notify();
     }
@@ -326,20 +297,12 @@ impl TrendPlot {
     pub(crate) fn history_range(&self) -> Option<TimeRange> {
         self.data_span()?;
         let (a, b) = self.view.target();
-        let (shown_a, shown_b) = self.view.shown();
-        let bucket = self.bucket_for(a, b, self.chart_width());
-        let target = aligned_range(a, b, bucket);
-        let shown = aligned_range(
-            shown_a,
-            shown_b,
-            self.bucket_for(shown_a, shown_b, self.chart_width()),
-        );
-        Some((target.from.min(shown.from), target.to.max(shown.to)).into())
-    }
-
-    fn invalidate(&mut self) {
-        self.built = None;
-        self.nav_runs = None;
+        // 跳转时无需下载缓动起点到目标窗口之间的所有日期。
+        Some(aligned_range(
+            a,
+            b,
+            self.bucket_for(a, b, self.chart_width()),
+        ))
     }
 
     pub(crate) fn set_interval(&mut self, interval_ms: Option<u64>, cx: &mut Context<Self>) {
@@ -357,10 +320,7 @@ impl TrendPlot {
             } else if let (true, Some(milliseconds), Some(latest)) = (
                 was_paused,
                 interval_ms,
-                self.live
-                    .back()
-                    .and_then(|point| u64::try_from(point.at).ok())
-                    .or_else(|| self.history.back().map(|point| point.at)),
+                self.live.back().map(|point| point.at),
             ) {
                 self.timeline =
                     Some(timeline.advance(latest, now, Duration::from_millis(milliseconds)));
@@ -380,27 +340,18 @@ impl TrendPlot {
         match self.timeline {
             Some(timeline) if reduced_motion => timeline.to,
             Some(timeline) => timeline.at(now),
-            None => self
-                .stored_anchor
-                .map(|at| at as f64)
-                .or_else(|| self.history.back().map(|sample| sample.at as f64))
-                .unwrap_or(0.),
+            None => self.stored_anchor.map_or(0., |at| at as f64),
         }
     }
 
     fn data_span(&self) -> Option<(f64, f64)> {
-        let legacy = self
-            .history
-            .front()
-            .zip(self.history.back())
-            .map(|(a, b)| (a.at as f64, b.at as f64));
         let live = self.live_extent.map(|(a, b)| (a as f64, b as f64));
         let stored = self
             .stored
             .as_ref()
             .and_then(|data| data.extent)
             .map(|extent| (extent.from as f64, extent.to as f64));
-        [legacy, live, stored]
+        [live, stored]
             .into_iter()
             .flatten()
             .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))
@@ -410,13 +361,6 @@ impl TrendPlot {
         if let Some((first, last)) = self.data_span() {
             self.view.extend_history(first, last, clock);
         }
-    }
-
-    fn modern(&self) -> bool {
-        self.stored
-            .as_ref()
-            .is_some_and(|stored| stored.extent.is_some())
-            || !self.live.is_empty()
     }
 
     fn interactive(&self) -> bool {
@@ -465,17 +409,18 @@ impl TrendPlot {
     }
 
     fn hover_at(&mut self, x: Pixels, y: Pixels, cx: &mut Context<Self>) {
-        if let Some(bounds) = self.chart_bounds.get()
-            && x >= bounds.left()
-            && x <= bounds.right()
-            && y >= bounds.top()
-            && y <= bounds.bottom()
-        {
-            self.hover = Some((x, y));
-        } else {
-            self.hover = None;
+        let hover = self
+            .chart_bounds
+            .get()
+            .filter(|bounds| {
+                (bounds.left()..=bounds.right()).contains(&x)
+                    && (bounds.top()..=bounds.bottom()).contains(&y)
+            })
+            .map(|_| (x, y));
+        if self.hover != hover {
+            self.hover = hover;
+            cx.notify();
         }
-        cx.notify();
     }
 
     pub(crate) fn clear_hover(&mut self, cx: &mut Context<Self>) {
@@ -501,27 +446,12 @@ impl TrendPlot {
     fn bucket_for(&self, a: f64, b: f64, width: f32) -> u64 {
         let target = (width / 2.6).round().clamp(60., 640.) as usize;
         let range: TimeRange = (a.floor() as i64, (b.floor() as i64).saturating_add(1)).into();
-        let visible = if self.modern() {
-            let stored = self
-                .stored
-                .as_ref()
-                .map_or(0, |stored| stored.visible_count(range));
-            let live = self
-                .live
-                .iter()
-                .filter(|point| range.from <= point.at && point.at < range.to)
-                .count();
-            // 尾段常与实时样本重复，不能把同一段采样密度计算两次。
-            stored.max(live)
-        } else {
-            let first = self
-                .history
-                .partition_point(|sample| (sample.at as f64) < a);
-            let last = self
-                .history
-                .partition_point(|sample| (sample.at as f64) <= b);
-            last.saturating_sub(first)
-        };
+        let stored = self
+            .stored
+            .as_ref()
+            .map_or(0, |stored| stored.visible_count(range));
+        // 尾段常与实时样本重复，不能把同一段采样密度计算两次。
+        let visible = stored.max(visible_live_count(&self.live, range));
         aggregation::bucket_size((b - a).max(1.), target, visible)
     }
 
@@ -540,29 +470,14 @@ impl TrendPlot {
         let (a, b) = self.view.shown();
         let range = aligned_range(a, b, bucket);
         let (start, end) = (range.from as f64, range.to as f64);
-        if self.modern() {
-            let merged = playback::merge(self.stored.as_ref(), &self.live, range);
-            self.steps = Rc::new(
-                merged
-                    .series
-                    .map(|series| aggregation::covered_runs(series, bucket)),
-            );
-            self.bands = merged.bands.into();
-            self.marks = merged.marks.into();
-        } else {
-            let first = self
-                .history
-                .partition_point(|sample| (sample.at as f64) < start)
-                .saturating_sub(2);
-            let last = (self
-                .history
-                .partition_point(|sample| (sample.at as f64) <= end)
-                + 2)
-            .clamp(first, self.history.len());
-            self.steps = Rc::new(std::array::from_fn(|index| {
-                aggregation::runs(self.history.range(first..last), index, bucket)
-            }));
-        }
+        let merged = playback::merge(self.stored.as_ref(), &self.live, range);
+        self.steps = Rc::new(
+            merged
+                .series
+                .map(|series| StepSeries::new(aggregation::covered_runs(series, bucket))),
+        );
+        self.bands = merged.bands.into();
+        self.marks = merged.marks.into();
         self.built = Some(Built { start, end, bucket });
     }
 
@@ -571,23 +486,11 @@ impl TrendPlot {
             && let Some((first, last)) = self.data_span()
             && let Some(index) = self.visible.iter().position(|visible| *visible)
         {
-            let count = self.history.len()
-                + self.live.len()
-                + self.stored.as_ref().map_or(0, |stored| stored.count);
-            let bucket = aggregation::bucket_size(last - first, 640, count);
-            let runs = if self.modern() {
-                let extent = (first.floor() as i64, (last.ceil() as i64).saturating_add(1)).into();
-                let mut merged = playback::merge(self.stored.as_ref(), &self.live, extent);
-                let current = std::mem::take(&mut merged.series[index]);
-                if let Some(overview) = &self.nav_history {
-                    overview.runs(index, current)
-                } else {
-                    aggregation::covered_runs(current, bucket)
-                }
-            } else {
-                aggregation::runs(&self.history, index, bucket)
-            };
-            self.nav_runs = Some((index, runs.into()));
+            let extent = (first.floor() as i64, (last.ceil() as i64).saturating_add(1)).into();
+            let runs = self
+                .nav_cache
+                .runs(index, extent, self.nav_history.as_deref(), &self.live);
+            self.nav_runs = Some((index, Rc::new(StepSeries::new(runs))));
         }
     }
 
@@ -709,39 +612,6 @@ impl TrendPlot {
         self.view.zoom_at(factor, 0.35, SLOW);
         cx.notify();
     }
-
-    /// 开发用：灌入一段合成历史，便于离线核对界面。
-    #[cfg(debug_assertions)]
-    pub(crate) fn seed(
-        &mut self,
-        last_at: u64,
-        step_ms: u64,
-        count: usize,
-        cx: &mut Context<Self>,
-    ) {
-        let first = last_at.saturating_sub(step_ms * (count.saturating_sub(1) as u64));
-        for index in 0..count {
-            let at = first + step_ms * index as u64;
-            let phase = index as f32 / 41.;
-            let values = [
-                Some(35.0 + 28.0 * phase.sin() + 4.0 * (phase * 7.).sin()),
-                Some(46.0 + 12.0 * (phase * 0.37).cos()),
-                Some(22.0 + 18.0 * (phase * 0.9).sin().abs()),
-            ];
-            self.history.push_back(Sample {
-                at,
-                values: values.map(|value| value.map(|value| value.clamp(0., 100.) / 100.)),
-            });
-        }
-        let now = Instant::now();
-        self.timeline = Some(Timeline::resting(last_at as f64, now));
-        if let Some((first_at, _)) = self.data_span() {
-            self.view.extend(first_at, last_at as f64);
-        }
-        self.built = None;
-        self.nav_runs = None;
-        cx.notify();
-    }
 }
 
 /// UTC 整桶范围另留缓冲；余数按欧几里得定义计算，兼顾纪元前时间。
@@ -758,19 +628,6 @@ fn aligned_range(a: f64, b: f64, bucket: u64) -> TimeRange {
         .into()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::aligned_range;
-
-    #[test]
-    fn history_query_covers_full_utc_buckets_and_carry_in_margin() {
-        let range = aligned_range(-1_050.25, 18_300.75, 5_000);
-        assert_eq!(range, (-10_000, 25_000).into());
-        assert_eq!(range.from.rem_euclid(5_000), 0);
-        assert_eq!(range.to.rem_euclid(5_000), 0);
-    }
-}
-
 impl Render for TrendPlot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Instant::now();
@@ -778,7 +635,9 @@ impl Render for TrendPlot {
         let clock = self.clock(now, reduced_motion);
         self.update_extent(clock);
         let tweening = self.view.advance(now, !reduced_motion);
-        let flowing = self.interval_ms.is_some()
+        // 定格后仅在采样、交互或短暂过渡时重绘，不再跟着播放时钟持续刷新。
+        let flowing = self.view.following()
+            && self.interval_ms.is_some()
             && !reduced_motion
             && self.timeline.is_some_and(|timeline| clock < timeline.to);
         let navigating = self.drag.is_none()
@@ -798,13 +657,17 @@ impl Render for TrendPlot {
             .iter()
             .zip(visible)
             .filter(|(_, show)| *show)
-            .filter_map(|(runs, _)| StepRun::peak_in(runs, (start, end)))
+            .filter_map(|(series, _)| series.peak_in((start, end)))
             .reduce(f32::max);
         let (axis_top, axis_marks, axis_moving) = self.axis.update(peak, now, !reduced_motion);
-        if (tweening || flowing || navigating || axis_moving) && window.is_visible() {
+        // 失焦时 GPUI 只把帧率降到 30 fps；趋势图不需要在后台持续动画，
+        // 保留采样触发的单帧刷新即可。
+        if (tweening || flowing || navigating || axis_moving)
+            && window.is_visible()
+            && window.is_window_active()
+        {
             window.request_animation_frame();
         }
-        let grid_marks = axis_marks.clone();
         let theme = cx.theme();
         let grid = theme.chart_grid;
         let marker_edge = theme.background.blend(theme.group_box);
@@ -819,20 +682,18 @@ impl Render for TrendPlot {
         let hover_values = hover.map_or([None; SERIES.len()], |(_, at)| {
             std::array::from_fn(|index| {
                 visible[index]
-                    .then(|| StepRun::reading_at(&self.steps[index], at))
+                    .then(|| self.steps[index].reading_at(at))
                     .flatten()
             })
         });
-        let ticks: Vec<_> = if !has_data {
-            Vec::new()
+        let ticks = if has_data {
+            self.ticks.for_window(start, end, measured_width, now)
         } else {
-            tick_times(start, end, measured_width)
-                .into_iter()
-                .map(|at| (((at - start) / span) as f32, tick_label(at, span)))
-                .collect()
+            Rc::default()
         };
+        let fraction_at = move |at: f64| ((at - start) / span) as f32;
         let label_inset = (45. / measured_width.max(1.)).min(0.5);
-        let tick_lines: Vec<_> = ticks.iter().map(|(fraction, _)| *fraction).collect();
+        let tick_lines = ticks.clone();
         let sync = self.stored.as_ref().map(|stored| &stored.status);
         let annotation = hover.and_then(|(_, at)| {
             status::annotation(
@@ -885,7 +746,7 @@ impl Render for TrendPlot {
                             .flex_shrink_0()
                             .text_size(px(11.))
                             .text_color(muted)
-                            .children(axis_marks.into_iter().map(|(value, at, alpha)| {
+                            .children(axis_marks.iter().map(|&(value, at, alpha)| {
                                 div()
                                     .absolute()
                                     .right(px(9.))
@@ -976,26 +837,29 @@ impl Render for TrendPlot {
                                                     status_colors,
                                                     window,
                                                 );
-                                                for &(_, at, alpha) in &grid_marks {
+                                                // 轴对齐网格无需逐线生成描边路径。
+                                                for &(_, at, alpha) in &axis_marks {
                                                     let y = bounds.top()
-                                                        + bounds.size.height * at.max(0.);
-                                                    let mut rule = PathBuilder::stroke(px(1.));
-                                                    rule.move_to(point(bounds.left(), y));
-                                                    rule.line_to(point(bounds.right(), y));
-                                                    if let Ok(path) = rule.build() {
-                                                        window
-                                                            .paint_path(path, grid.opacity(alpha));
-                                                    }
+                                                        + (bounds.size.height - px(1.))
+                                                            * at.clamp(0., 1.);
+                                                    window.paint_quad(fill(
+                                                        Bounds::new(
+                                                            point(bounds.left(), y),
+                                                            size(bounds.size.width, px(1.)),
+                                                        ),
+                                                        grid.opacity(alpha),
+                                                    ));
                                                 }
-                                                let mut rules = PathBuilder::stroke(px(1.));
-                                                for fraction in &tick_lines {
+                                                for (at, _) in tick_lines.iter() {
                                                     let x = bounds.left()
-                                                        + bounds.size.width * *fraction;
-                                                    rules.move_to(point(x, bounds.top()));
-                                                    rules.line_to(point(x, bounds.bottom()));
-                                                }
-                                                if let Ok(path) = rules.build() {
-                                                    window.paint_path(path, grid);
+                                                        + bounds.size.width * fraction_at(*at);
+                                                    window.paint_quad(fill(
+                                                        Bounds::new(
+                                                            point(x, bounds.top()),
+                                                            size(px(1.), bounds.size.height),
+                                                        ),
+                                                        grid,
+                                                    ));
                                                 }
                                                 for (index, runs) in steps.iter().enumerate() {
                                                     if visible[index] {
@@ -1080,7 +944,8 @@ impl Render for TrendPlot {
                     .child(
                         div().relative().flex_1().min_w_0().h_full().children(
                             ticks
-                                .into_iter()
+                                .iter()
+                                .map(|(at, label)| (fraction_at(*at), label))
                                 .filter(|(fraction, _)| {
                                     (label_inset..=1. - label_inset).contains(fraction)
                                 })
@@ -1093,7 +958,7 @@ impl Render for TrendPlot {
                                         .w(px(90.))
                                         .text_center()
                                         .line_height(px(17.))
-                                        .child(label)
+                                        .child(label.clone())
                                 }),
                         ),
                     ),
@@ -1101,5 +966,53 @@ impl Render for TrendPlot {
             .children(legend)
             .child(self.navigator(cx))
             .children(self.drag.is_some().then(|| self.navigator_drag_capture(cx)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LivePoint, TimeRange, VecDeque, aligned_range, live_segments, visible_live_count};
+
+    #[test]
+    fn live_count_handles_wraparound_equal_times_and_clock_rollback() {
+        let mut live = VecDeque::with_capacity(8);
+        let point = |at, epoch| LivePoint {
+            at,
+            epoch,
+            rollback: false,
+            identity: common::SampleIdentity {
+                session_id: [1; 16],
+                sample_seq: at as u64,
+            },
+            period: 1000,
+            values: [None; 3],
+        };
+        assert_eq!(visible_live_count(&live, (0, 10).into()), 0);
+        live.extend((0..8).map(|at| point(at, 0)));
+        live.drain(..5);
+        live.extend([
+            point(8, 0),
+            point(3, 1),
+            point(5, 1),
+            point(5, 1),
+            point(2, 2),
+        ]);
+        assert!(!live.as_slices().1.is_empty());
+        assert_eq!(live_segments(&live).count(), 4);
+        for from in 0..10 {
+            for to in from..=10 {
+                let range: TimeRange = (from, to).into();
+                let expected = live.iter().filter(|p| from <= p.at && p.at < to).count();
+                assert_eq!(visible_live_count(&live, range), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn history_query_covers_full_utc_buckets_and_carry_in_margin() {
+        let range = aligned_range(-1_050.25, 18_300.75, 5_000);
+        assert_eq!(range, (-10_000, 25_000).into());
+        assert_eq!(range.from.rem_euclid(5_000), 0);
+        assert_eq!(range.to.rem_euclid(5_000), 0);
     }
 }

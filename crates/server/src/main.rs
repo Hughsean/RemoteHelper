@@ -10,13 +10,25 @@ mod protocol;
 mod server;
 mod state;
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, AutoStart};
 use crate::state::AppState;
+use anyhow::Context;
 use std::net::SocketAddr;
 use std::time::Duration;
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() -> anyhow::Result<()> {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--version" || arg == "-V")
+    {
+        println!(concat!(
+            env!("CARGO_PKG_NAME"),
+            " ",
+            env!("CARGO_PKG_VERSION")
+        ));
+        return Ok(());
+    }
     // 初始化 tracing
     #[cfg(debug_assertions)]
     let _guard = common::logging::tracing_init(Some("logs"), Some("server"), tracing::Level::DEBUG);
@@ -47,16 +59,10 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let (config, config_bytes) = AppConfig::load()?;
-    let identity = match identity::load(config_path) {
-        Ok(identity) => {
-            tracing::info!(fingerprint = %identity.fingerprint(), "已加载历史服务端身份");
-            Some(std::sync::Arc::new(identity))
-        }
-        Err(err) => {
-            tracing::warn!(%err, "历史服务端身份不可用；仅开放旧版实时连接及本地记录");
-            None
-        }
-    };
+    let identity = identity::load(config_path).context(
+        "无法加载服务端身份。首次部署请运行 RemoteHelperServer --init-server-identity。已有部署请检查身份文件及其权限。",
+    )?;
+    tracing::info!(fingerprint = %identity.fingerprint(), "已加载服务端身份");
 
     let recorder = match history::Recorder::start(
         config.history.dir.clone(),
@@ -74,16 +80,15 @@ async fn main() -> anyhow::Result<()> {
             None
         }
     };
-    let mut state = AppState::new(
+    let state = AppState::new(
         config.clone(),
+        identity,
         recorder.as_ref().map(history::Recorder::handle),
         &config_bytes,
     );
-    state.identity = identity;
     let monitor = state.monitor.spawn(state.history.clone());
     let result = match &monitor {
         Ok(_) => {
-            handlers::register_default_handlers();
             // 可选硬件驱动初始化时，主机基础指标仍可开始采样。
             let _driver = std::thread::Builder::new()
                 .name("hardware-driver".into())
@@ -122,93 +127,29 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("正在关闭，终止子进程...");
     cleanup::log_remaining_connections(&state);
     cleanup::terminate_services(&state).await;
-    cleanup::terminate_web_tunnel(&state).await;
+    cleanup::terminate_tunnel(&state).await;
     result.and(monitor_result).and(recorder_result)
 }
 
 async fn serve(config: &AppConfig, state: &AppState) -> anyhow::Result<()> {
-    wait_for_network(config).await;
+    health::wait_for_network(&config.server).await?;
     auto_start_services(state).await;
-    if let Err(err) = process::start_web_tunnel(state).await {
-        tracing::error!(%err, "启动 Web 隧道失败");
+    if let Err(err) = process::start_tunnel(state).await {
+        tracing::error!(%err, "启动 frpc 隧道失败");
     }
-    let addr = SocketAddr::from(([0, 0, 0, 0], config.web_panel.local_port));
+    let addr = SocketAddr::from(([0, 0, 0, 0], config.server.local_port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("正在监听 {}", addr);
-    run_accept_loop(listener, state.clone(), config.web_panel.max_connections).await;
+    run_accept_loop(listener, state.clone(), config.server.max_connections).await;
     Ok(())
 }
 
-async fn wait_for_network(config: &AppConfig) {
-    let no_url = config.web_panel.health_check_url.is_none();
-    let no_delay = config.web_panel.startup_delay_secs == 0;
-
-    if no_url && no_delay {
-        return;
-    }
-
-    tracing::info!(
-        "等待网络初始化... {} 秒",
-        config.web_panel.startup_delay_secs
-    );
-
-    let delay = config.web_panel.startup_delay_secs;
-
-    if !no_delay && no_url {
-        tokio::time::sleep(Duration::from_secs(delay)).await;
-    } else if !no_url {
-        let timeout = delay.max(3);
-        let mut sleep_time = 3;
-        loop {
-            let connected =
-                health::test_http_503(config.web_panel.health_check_url.as_ref().unwrap(), timeout)
-                    .await
-                    .unwrap_or(false);
-
-            if connected {
-                tracing::info!("检测到网络初始化完成");
-                break;
-            }
-            tracing::warn!("网络尚未初始化完成，{} 秒后重试...", sleep_time);
-            tokio::time::sleep(Duration::from_secs(sleep_time)).await;
-            sleep_time = (sleep_time * 2).min(timeout * 6);
-        }
-    }
-}
-
 async fn auto_start_services(state: &AppState) {
-    tracing::info!("正在启动自动启动服务...");
-    let auto_start_count = state
-        .config
-        .service
-        .iter()
-        .filter(|s| s.auto_start != crate::config::AutoStart::None)
-        .count();
-    tracing::info!("发现 {} 个标记为自动启动的服务", auto_start_count);
-
     for (id, svc) in state.config.service.iter().enumerate() {
-        match svc.auto_start {
-            crate::config::AutoStart::None => {}
-            crate::config::AutoStart::OneShot => {
-                tracing::info!("OneShot 自动启动服务 ID {}: {}", id, svc.description);
-                if let Err(e) = process::start_service(state, id).await {
-                    tracing::error!("自动启动服务失败 {} ({}): {}", id, svc.description, e);
-                } else {
-                    tracing::info!("成功 OneShot 启动服务 ID {}", id);
-                }
-            }
-            crate::config::AutoStart::Continuous => {
-                tracing::info!(
-                    "Continuous 自动启动服务 ID {}: {}（持久运行，保留 PID 以便后续销毁）",
-                    id,
-                    svc.description
-                );
-                if let Err(e) = process::start_service(state, id).await {
-                    tracing::error!("自动启动服务失败 {} ({}): {}", id, svc.description, e);
-                } else {
-                    tracing::info!("成功 Continuous 启动服务 ID {}", id);
-                }
-            }
+        if svc.auto_start != AutoStart::None
+            && let Err(e) = process::start_service(state, id).await
+        {
+            tracing::error!("自动启动服务失败 {} ({}): {}", id, svc.description, e);
         }
     }
 }

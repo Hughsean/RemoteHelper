@@ -5,6 +5,7 @@ members = ["crates/*"]
 default-members = ["crates/server"]
 
 [workspace.package]
+version = "4.0.0"
 authors = ["Hughsean<Hughsean.F@outlook.com>"]
 edition = "2024"
 license = "MIT"
@@ -13,49 +14,42 @@ publish = false
 [workspace.dependencies]
 aes-gcm = "0.11.1"
 anyhow = "1.0.105"
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 base64 = "0.23.1"
 clap = "4.6.10"
 crc32c = "0.6.9"
 dirs = "7.0.0"
-ed25519-dalek = { version = "3.0.0", features = ["rand_core"] }
+ed25519-dalek = "3.0.0"
 embed-resource = "3.0.12"
-gpui-kit = "=0.11.0"
-hmac = "0.13.0"
+gpui-kit = "=1.0.0"
 libc = "0.2.191"
-log = "0.4.35"
 nvml-wrapper = "0.13.0"
-rand = "0.10.4"
-rand_core = "0.10.1"
+rand = "0.10.5"
 raw-cpuid = "11.6.0"
 raw-window-handle = "0.6.2"
-reqwest = "0.13.5"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+# Windows 服务端仅检查 HTTP 状态码，HTTPS 使用系统 TLS。
+reqwest = { version = "0.13.5", default-features = false, features = [
+  "native-tls",
+  "http2",
+  "system-proxy",
+] }
+rpassword = "7.5.5"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 sha2 = "0.11.3"
-sysinfo = "0.40.5"
+sysinfo = { version = "0.40.5", default-features = false, features = ["system", "network"] }
 thiserror = "2.0.21"
 time = { version = "0.3.55", features = [
   "formatting",
   "macros",
   "local-offset",
 ] }
-tokio = { version = "1.54.1", features = [
-  "rt",
-  "rt-multi-thread",
-  "macros",
-  "time",
-] }
-toml = "1.2.3+spec-1.1.0"
-toml_edit = "0.25.21+spec-1.1.0"
-tracing = "0.1.44"
-tracing-appender = "0.2.5"
-tracing-subscriber = { version = "0.3.23", features = [
-  "env-filter",
-  "time",
-  "local-time",
-] }
-winapi = "0.3.9"
-windows = "0.101.0"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "time"] }
+toml = "1.2.3"
+toml_edit = "0.25.21"
+tracing = "0.1.45"
+tracing-appender = "0.2.6"
+tracing-subscriber = { version = "0.3.24", features = ["time"] }
 windows-sys = "0.101.0"
 x25519-dalek = "3.0.0"
 zstd = "0.14.5"

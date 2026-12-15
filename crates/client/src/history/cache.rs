@@ -8,6 +8,7 @@ use std::{
 
 use ::history::{DayHeader, FileKind, PACKET_HEADER_LEN, packet_len};
 use common::history_api::{DayEntry, PacketPage, TailCursor};
+use common::storage::{atomic_write, sync_dir};
 
 use super::{
     decode::{Decoder, Playback, page_bytes},
@@ -70,6 +71,7 @@ struct Prefix {
 struct Tail {
     cursor: TailCursor,
     bytes: Vec<u8>,
+    range: Option<TimeRange>,
 }
 
 fn hosts_path() -> HistoryResult<PathBuf> {
@@ -136,22 +138,6 @@ fn read_meta(root: &Path) -> HistoryResult<Meta> {
     Ok(meta)
 }
 
-fn sync_dir(root: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    File::open(root)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = root;
-    Ok(())
-}
-
-fn save_meta(root: &Path, meta: &Meta) -> HistoryResult<()> {
-    let bytes = serde_json::to_vec(meta)?;
-    if bytes.len() as u64 > MANIFEST_LIMIT {
-        return Err(HistoryError::Limit("清单大小"));
-    }
-    atomic_json(root, "history.v1.json", &bytes)
-}
-
 fn config_path() -> HistoryResult<PathBuf> {
     Ok(dirs::config_dir()
         .ok_or(HistoryError::Protocol("无法定位客户端设置目录"))?
@@ -177,57 +163,8 @@ pub(super) fn load_policy() -> HistoryResult<CachePolicy> {
 pub(super) fn save_policy(policy: CachePolicy) -> HistoryResult<()> {
     let root = config_path()?;
     fs::create_dir_all(&root)?;
-    atomic_json(&root, "settings.json", &serde_json::to_vec_pretty(&policy)?)
-}
-
-#[cfg(not(windows))]
-fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
-    fs::rename(from, to)
-}
-
-#[cfg(windows)]
-fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
-    }
-    const REPLACE_EXISTING: u32 = 1;
-    const WRITE_THROUGH: u32 = 8;
-    let c_path = |path: &Path| -> io::Result<Vec<u16>> {
-        let mut wide: Vec<_> = path.as_os_str().encode_wide().collect();
-        if wide.contains(&0) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "路径含空字符"));
-        }
-        wide.push(0);
-        Ok(wide)
-    };
-    let from = c_path(from)?;
-    let to = c_path(to)?;
-    // 两个以空字符结尾的 UTF-16 路径在调用返回前保持有效。
-    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), REPLACE_EXISTING | WRITE_THROUGH) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-fn atomic_json(root: &Path, name: &str, bytes: &[u8]) -> HistoryResult<()> {
-    let temp = root.join(format!("history-{:032x}.tmp", rand::random::<u128>()));
-    let result = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        replace_file(&temp, &root.join(name))?;
-        sync_dir(root)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(temp);
-    }
-    Ok(result?)
+    let bytes = serde_json::to_vec_pretty(&policy)?;
+    Ok(atomic_write(&root.join("settings.json"), &bytes)?)
 }
 
 impl HistoryCache {
@@ -470,13 +407,18 @@ impl HistoryCache {
 
     pub async fn query(&self, range: TimeRange) -> HistoryResult<HistoryQuery> {
         check_range(range)?;
-        self.run(move |state| state.query(range, DAY_MS)).await
+        self.run(move |state| state.query(range, true, true)).await
     }
 
-    /// 供总览分段读取，保留跨边界的邻点，同时跳过与短区间无关的相邻日文件。
-    pub async fn query_overview(&self, range: TimeRange) -> HistoryResult<HistoryQuery> {
+    /// 总览不改变主图的淘汰顺序。缓存封存日时排除尾部，避免尾部替换邻点。
+    pub async fn query_overview(
+        &self,
+        range: TimeRange,
+        include_tail: bool,
+    ) -> HistoryResult<HistoryQuery> {
         check_range(range)?;
-        self.run(move |state| state.query(range, 180_000)).await
+        self.run(move |state| state.query(range, false, include_tail))
+            .await
     }
 
     pub async fn extent(&self) -> HistoryResult<Option<TimeRange>> {
@@ -495,13 +437,15 @@ impl HistoryCache {
         .await
     }
 
-    pub async fn latest_wall_ms(&self) -> HistoryResult<Option<i64>> {
+    /// 离线打开时定位到本地实际可读的最后一个采样时刻。
+    pub async fn latest_cached_sample_ms(&self) -> HistoryResult<Option<i64>> {
         self.run(|state| {
             Ok(state
-                .meta
-                .summary
-                .as_ref()
-                .and_then(|summary| summary.latest_wall_ms))
+                .prefixes
+                .values()
+                .filter_map(|prefix| prefix.decoder.data_range)
+                .map(|range| range.to - 1)
+                .max())
         })
         .await
     }
@@ -559,15 +503,18 @@ impl HistoryCache {
         .await
     }
 
-    pub(super) async fn offset(&self, day: DayEntry) -> HistoryResult<u64> {
+    /// 返回可续传的已验证前缀和该日的存储位置，命中内存时更新淘汰顺序。
+    pub(super) async fn resume(&self, day: DayEntry) -> HistoryResult<(u64, bool)> {
         self.run(move |state| {
             let key = (day.day, day.day_id);
-            let lock = state.writer_lock()?;
-            if state.root.is_some() && state.prefixes.get(&key).is_none_or(|p| p.memory.is_none()) {
+            if state.prefixes.get(&key).is_some_and(|p| p.memory.is_some()) {
+                state.touch_memory(key);
+            } else if state.root.is_some() {
+                let _lock = state.writer_lock()?;
                 state.reload_if_changed(key)?;
             }
-            drop(lock);
-            Ok(state.prefixes.get(&key).map_or(0, |p| p.decoder.offset))
+            let offset = state.prefixes.get(&key).map_or(0, |p| p.decoder.offset);
+            Ok((offset, state.use_disk(&day)))
         })
         .await
     }
@@ -601,14 +548,24 @@ impl HistoryCache {
             {
                 return Err(HistoryError::Limit("尾部快照大小或边界"));
             }
+            let mut range = None;
             if !bytes.is_empty() {
-                Decoder::new(&bytes, FileKind::Wal, None)?.all(&bytes[HEADER as usize..], None)?;
+                let mut decoder = Decoder::new(&bytes, FileKind::Wal, None)?;
+                decoder.all(&bytes[HEADER as usize..], None)?;
+                range = decoder.data_range;
+                if let Some(gap) = decoder.gap_range {
+                    extend_range(&mut range, gap.from, gap.to);
+                }
             }
             let previous = state.committed_tail;
             state
                 .tails
                 .retain(|old| old.cursor.wal_generation != cursor.wal_generation);
-            state.tails.push_front(Tail { cursor, bytes });
+            state.tails.push_front(Tail {
+                cursor,
+                bytes,
+                range,
+            });
             state.tails.retain(|tail| {
                 tail.cursor.wal_generation == cursor.wal_generation
                     || Some(tail.cursor.wal_generation) == previous
@@ -698,12 +655,16 @@ impl State {
         let Some(root) = &self.root else {
             return Ok(());
         };
-        while serde_json::to_vec(&self.meta)?.len() as u64 > MANIFEST_LIMIT
-            && self.meta.directories.len() > 1
-        {
+        loop {
+            let bytes = serde_json::to_vec(&self.meta)?;
+            if bytes.len() as u64 <= MANIFEST_LIMIT {
+                return Ok(atomic_write(&root.join("history.v1.json"), &bytes)?);
+            }
+            if self.meta.directories.len() <= 1 {
+                return Err(HistoryError::Limit("清单大小"));
+            }
             self.meta.directories.pop_back();
         }
-        save_meta(root, &self.meta)
     }
 
     fn quarantine(&mut self, key: DayKey, why: &str, writable: bool) -> HistoryResult<()> {
@@ -728,6 +689,11 @@ impl State {
             self.memory_bytes = self.memory_bytes.saturating_sub(bytes.len() as u64);
             self.memory_lru.retain(|old| *old != key);
         }
+    }
+
+    fn touch_memory(&mut self, key: DayKey) {
+        self.memory_lru.retain(|old| *old != key);
+        self.memory_lru.push_back(key);
     }
 
     fn reload_if_changed(&mut self, key: DayKey) -> HistoryResult<()> {
@@ -796,6 +762,28 @@ impl State {
                     ))
     }
 
+    fn use_disk(&self, day: &DayEntry) -> bool {
+        if let Some(prefix) = self.prefixes.get(&(day.day, day.day_id)) {
+            return prefix.memory.is_none();
+        }
+        if !self.disk_day(day.day) {
+            return false;
+        }
+        let limit = self.policy.retention_bytes;
+        if limit == 0 {
+            return true;
+        }
+        // 按 UTC 日从旧到新整日淘汰。比当前日新的磁盘数据已占满配额时，
+        // 直接在内存中回放旧日，避免刚下载完就清理、下轮又从头下载。
+        let mut free = limit;
+        for (_, prefix) in self.prefixes.range((day.day, [0; 16])..) {
+            if prefix.memory.is_none() {
+                free = free.saturating_sub(prefix.decoder.offset);
+            }
+        }
+        day.published_through <= free
+    }
+
     fn append(&mut self, day: DayEntry, after: u64, bytes: Vec<u8>) -> HistoryResult<()> {
         let key = (day.day, day.day_id);
         let lock = self.writer_lock()?;
@@ -824,14 +812,7 @@ impl State {
         if after == end {
             return Ok(());
         }
-        let use_disk = self.prefixes.get(&key).map_or_else(
-            || {
-                self.disk_day(day.day)
-                    && (self.policy.retention_bytes == 0
-                        || day.published_through <= self.policy.retention_bytes)
-            },
-            |p| p.memory.is_none(),
-        );
+        let use_disk = self.use_disk(&day);
         if !use_disk && end > self.policy.memory_bytes {
             return Err(HistoryError::Limit("单个日文件超过内存缓存容量"));
         }
@@ -886,8 +867,7 @@ impl State {
             }
             buffer.extend_from_slice(&bytes);
             self.memory_bytes += bytes.len() as u64;
-            self.memory_lru.retain(|old| *old != key);
-            self.memory_lru.push_back(key);
+            self.touch_memory(key);
         } else {
             let root = self.root.as_ref().expect("磁盘缓存需要分区目录");
             let path = root.join(day_name(key));
@@ -994,14 +974,29 @@ impl State {
             .flatten()
             .fold(0u64, |sum, (_, _, len)| sum.saturating_add(*len));
         for (day, entries) in disk {
-            if self.disk_day(day)
-                && (self.policy.retention_bytes == 0 || size <= self.policy.retention_bytes)
+            let retained = self.disk_day(day);
+            if retained && (self.policy.retention_bytes == 0 || size <= self.policy.retention_bytes)
             {
                 break;
             }
             for (path, key, len) in entries {
                 if let Some(key) = key {
-                    self.remove_prefix(key);
+                    // 已缓存的日文件也可能因新一轮追加越过配额。仅用剩余内存
+                    // 承接有效前缀，不能挤掉同步时刚确定的可见数据。
+                    if retained
+                        && len <= self.policy.memory_bytes.saturating_sub(self.memory_bytes)
+                        && let Some(prefix) = self.prefixes.get_mut(&key)
+                        && prefix.memory.is_none()
+                        && prefix.decoder.offset == len
+                        && prefix.modified == fs::metadata(&path)?.modified().ok()
+                    {
+                        prefix.memory = Some(fs::read(&path)?);
+                        prefix.modified = None;
+                        self.memory_bytes += len;
+                        self.touch_memory(key);
+                    } else {
+                        self.remove_prefix(key);
+                    }
                 }
                 fs::remove_file(path)?;
                 size = size.saturating_sub(len);
@@ -1101,10 +1096,18 @@ impl State {
                 extend_range(&mut extent, r.from, r.to);
             }
         }
+        for range in self.tails.iter().filter_map(|tail| tail.range) {
+            extend_range(&mut extent, range.from, range.to);
+        }
         extent
     }
 
-    fn query(&mut self, range: TimeRange, margin: i64) -> HistoryResult<HistoryQuery> {
+    fn query(
+        &mut self,
+        range: TimeRange,
+        touch: bool,
+        include_tail: bool,
+    ) -> HistoryResult<HistoryQuery> {
         let _reader = self.root.as_deref().map(reader_lock).transpose()?;
         let mut result = HistoryQuery {
             summary: self.meta.summary.clone(),
@@ -1112,7 +1115,6 @@ impl State {
             local_extent: self.local_extent(),
             status: self.meta.status.clone(),
             warnings: self.warnings.iter().cloned().collect(),
-            tail_through: self.tails.front().map(|tail| tail.cursor),
             ..HistoryQuery::default()
         };
         let mut remote = BTreeMap::new();
@@ -1129,6 +1131,7 @@ impl State {
             }
         };
         let mut playback = Playback::new(range);
+        let mut touched = Vec::new();
         let mut keys: Vec<_> = self.prefixes.keys().copied().collect();
         // 先读目录确认的当前副本，再读旧代号；主机断网时仍读得到所有本地副本。
         keys.sort_by_key(|key| {
@@ -1138,10 +1141,7 @@ impl State {
                 *key,
             )
         });
-        let expanded = TimeRange {
-            from: range.from.saturating_sub(margin),
-            to: range.to.saturating_add(margin),
-        };
+        let expanded = with_neighbors(range);
         for key @ (day, day_id) in keys {
             let prefix = &self.prefixes[&key];
             let current = is_current(&key);
@@ -1157,22 +1157,6 @@ impl State {
                 from: i64::from(day) * DAY_MS,
                 to: (i64::from(day) + 1) * DAY_MS,
             };
-            if !(owner.intersects(expanded)
-                && (margin == DAY_MS || data_range.is_some_and(|data| data.intersects(expanded))))
-                && !gap_range.is_some_and(|gap| gap.intersects(range))
-            {
-                result.coverage.push(LocalCoverage {
-                    day,
-                    day_id,
-                    cached_through: offset,
-                    published_through: published,
-                    data_range,
-                    gap_range,
-                    durable: prefix.memory.is_none(),
-                    current,
-                });
-                continue;
-            }
             let coverage = LocalCoverage {
                 day,
                 day_id,
@@ -1183,19 +1167,28 @@ impl State {
                 durable: prefix.memory.is_none(),
                 current,
             };
+            let gap_visible = gap_range.is_some_and(|gap| gap.intersects(expanded));
+            if !data_range.unwrap_or(owner).intersects(expanded) && !gap_visible {
+                result.coverage.push(coverage);
+                continue;
+            }
             let source = HistorySource::Sealed {
                 day,
                 day_id,
                 current,
             };
             let play = if let Some(bytes) = &prefix.memory {
-                Decoder::new(bytes, FileKind::Day, Some(prefix.decoder.header))?
-                    .all(&bytes[HEADER as usize..], Some((&mut playback, source)))
+                play_day(
+                    io::Cursor::new(bytes),
+                    &prefix.decoder,
+                    true,
+                    &mut playback,
+                    source,
+                )
             } else {
                 play_file(
                     &self.root.as_ref().unwrap().join(day_name(key)),
-                    prefix.decoder.header,
-                    offset,
+                    prefix,
                     &mut playback,
                     source,
                 )
@@ -1212,19 +1205,33 @@ impl State {
             if published.is_some_and(|through| offset >= through) {
                 playback.prefer_day(day, data_range, gap_range);
             }
+            if touch && !coverage.durable && (owner.intersects(range) || gap_visible) {
+                touched.push(key);
+            }
             result.coverage.push(coverage);
         }
-        for tail in &self.tails {
-            if tail.bytes.is_empty() {
-                continue;
+        for key in touched {
+            self.touch_memory(key);
+        }
+        if include_tail {
+            for tail in &self.tails {
+                if let Some(range) = tail.range {
+                    result.tail_ranges.push((range, tail.cursor));
+                    if !range.intersects(expanded) {
+                        continue;
+                    }
+                }
+                if tail.bytes.is_empty() {
+                    continue;
+                }
+                let source = HistorySource::Tail {
+                    generation: tail.cursor.wal_generation,
+                };
+                Decoder::new(&tail.bytes, FileKind::Wal, None)?.all(
+                    &tail.bytes[HEADER as usize..],
+                    Some((&mut playback, source)),
+                )?;
             }
-            let source = HistorySource::Tail {
-                generation: tail.cursor.wal_generation,
-            };
-            Decoder::new(&tail.bytes, FileKind::Wal, None)?.all(
-                &tail.bytes[HEADER as usize..],
-                Some((&mut playback, source)),
-            )?;
         }
         playback.finish(&mut result);
         Ok(result)
@@ -1233,21 +1240,41 @@ impl State {
 
 fn play_file(
     path: &Path,
-    header: DayHeader,
-    through: u64,
+    prefix: &Prefix,
     playback: &mut Playback,
     source: HistorySource,
 ) -> HistoryResult<()> {
-    let mut file = File::open(path)?;
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    let unchanged = meta.len() == prefix.decoder.offset && meta.modified().ok() == prefix.modified;
+    play_day(file, &prefix.decoder, unchanged, playback, source)
+}
+
+fn play_day(
+    mut file: impl Read + Seek,
+    index: &Decoder,
+    unchanged: bool,
+    playback: &mut Playback,
+    source: HistorySource,
+) -> HistoryResult<()> {
     let mut bytes = [0; HEADER as usize];
     file.read_exact(&mut bytes)?;
-    let mut decoder = Decoder::new(&bytes, FileKind::Day, Some(header))?;
+    let mut decoder = Decoder::new(&bytes, FileKind::Day, Some(index.header))?;
     let mut packet = Vec::new();
-    while decoder.offset < through {
-        if !load_packet(&mut file, through - decoder.offset, &mut packet)? {
-            return Err(::history::Error::Truncated.into());
+    let skips = index
+        .skipped_blocks(playback, source)
+        .take_while(|_| unchanged);
+    for (stop, resume) in skips.chain(std::iter::once((index.offset, index.offset))) {
+        while decoder.offset < stop {
+            if !load_packet(&mut file, stop - decoder.offset, &mut packet)? {
+                return Err(::history::Error::Truncated.into());
+            }
+            decoder.packet(&packet, Some((playback, source)))?;
         }
-        decoder.packet(&packet, Some((playback, source)))?;
+        if resume > stop {
+            file.seek(SeekFrom::Start(resume))?;
+            decoder.offset = resume;
+        }
     }
     Ok(())
 }

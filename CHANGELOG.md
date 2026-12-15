@@ -7,12 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.0] - 2026-12-16
+
+### 升级说明
+
+- 客户端和服务端统一使用 v2 签名握手，需一起升级。首次部署请先运行 `RemoteHelperServer.exe --init-server-identity`，已有服务端身份可继续使用。
+- 运行新版 `keygen` 生成 `remotehelper-key.json`，更新服务端的授权公钥和需要的历史管理员公钥。密钥文件使用 Argon2id 和 AES-256-GCM。
+- 按 [配置示例](config.example.toml) 更新配置。`[web_panel]` 改为 `[server]`，隧道开关改为 `frpc_enabled`，服务控制开关改为 `allow_control`。
+
 ### 改进
 
+- 升级到 GPUI Kit 1.0.0，更新工作区依赖并固定发布构建的锁文件。监控和服务列表按需刷新，模拟数据与真实连接使用独立会话。
+- 趋势图按窗口读取压缩块，放大后重新加载细节。滑轨单独汇总已封存数据和最新尾段，增量更新实时曲线。
+- 历史同步优先下载可见日期。同一天内平移或跟随时复用下载进度，离开监控页后暂停新请求。新配置默认关闭预取，可在设置中调整。
+- 服务端按连接顺序处理请求，复用加密帧收发逻辑。Windows 硬件访问统一使用 `windows-sys`。
 - 监控页底栏的刷新间隔改为与趋势图一致的状态样式：圆点加时长，去掉下拉箭头，暂停时整体弱化。
 
 ### 修复
 
+- 修复首次封存前历史范围不完整、停录后过期日文件无法清理、跨窗口缺口被阶梯覆盖的问题。离线打开时定位到本地最新采样。
 - macOS 客户端补齐应用菜单和窗口快捷键：应用菜单提供设置、隐藏和退出，Command+Q、Command+W、Command+M、Control+Command+F 等快捷键恢复响应。
 
 ## [3.0.0] - 2026-11-26
@@ -289,7 +302,8 @@ The following features are planned for future releases:
 
 ---
 
-[Unreleased]: https://github.com/Hughsean/RemoteHelper/compare/v3.0.0...HEAD
+[Unreleased]: https://github.com/Hughsean/RemoteHelper/compare/v4.0.0...HEAD
+[4.0.0]: https://github.com/Hughsean/RemoteHelper/compare/v3.0.0...v4.0.0
 [3.0.0]: https://github.com/Hughsean/RemoteHelper/compare/v2.3.1...v3.0.0
 [2.3.1]: https://github.com/Hughsean/RemoteHelper/releases/tag/v2.3.1
 [2.3.0]: https://github.com/Hughsean/RemoteHelper/releases/tag/v2.3.0

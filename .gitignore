@@ -2,7 +2,6 @@
 /target
 /.target-cache/
 **/*.rs.bk
-Cargo.lock
 
 # Build outputs
 dist
@@ -39,6 +38,7 @@ desktop.ini
 *.pem
 *.crt
 keypair.json
+remotehelper-key.json
 /identity/
 
 # 本机历史采样数据
@@ -57,8 +57,8 @@ config.toml
 # Legacy
 yd*
 *.lock
+!/Cargo.lock
 
-config.toml
 Temp/
 
 session.md

@@ -98,9 +98,16 @@ mod tests {
         fs::create_dir(&path)?;
         let config = path.join("config.toml");
         let result = (|| -> Result<()> {
+            assert!(super::super::load(&config).is_err());
+            assert!(!path.join(DIRECTORY).exists());
             let first = super::super::initialize(&config, None)?.fingerprint();
             assert!(super::super::initialize(&config, None).is_err());
             assert_eq!(super::super::load(&config)?.fingerprint(), first);
+            let file = path.join(DIRECTORY).join(FILENAME);
+            fs::write(&file, b"corrupt")?;
+            assert!(super::super::load(&config).is_err());
+            assert!(super::super::initialize(&config, None).is_err());
+            assert_eq!(fs::read(&file)?, b"corrupt");
             Ok(())
         })();
         fs::remove_dir_all(path)?;

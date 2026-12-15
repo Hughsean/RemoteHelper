@@ -1,6 +1,6 @@
-use tracing;
+use windows_sys::Win32::System::SystemInformation::{GetSystemFirmwareTable, RSMB};
 
-/// 简单的 SMBIOS 基板（Baseboard）信息占位结构。
+/// SMBIOS 基板（Type 2）信息。
 #[derive(Debug, Clone)]
 pub struct SmbiosInfo {
     pub manufacturer: String,
@@ -9,133 +9,90 @@ pub struct SmbiosInfo {
     pub serial: Option<String>,
 }
 
-/// 从系统获取基板信息（Windows 实现：使用 `wmic baseboard get ... /format:list`）。
-///
-/// 备注：`wmic` 在一些系统上可能不可用；若失败则返回 None。
+/// 从 Windows 提供的原始 SMBIOS 表中读取基板信息。
 pub fn get_baseboard_info() -> Option<SmbiosInfo> {
-    #[cfg(target_os = "windows")]
-    {
-        use winapi::um::sysinfoapi::GetSystemFirmwareTable;
-
-        // Provider signature for raw SMBIOS table: 'RSMB' (ASCII)
-        let provider = u32::from_le_bytes(*b"RSMB");
-
-        // First call to get required buffer size
-        let size = unsafe { GetSystemFirmwareTable(provider, 0, std::ptr::null_mut(), 0) } as usize;
-        if size == 0 {
-            tracing::warn!("GetSystemFirmwareTable returned size 0 for RSMB");
-            return None;
-        }
-
-        let mut buf = vec![0u8; size];
-        let ret =
-            unsafe { GetSystemFirmwareTable(provider, 0, buf.as_mut_ptr() as *mut _, size as u32) };
-        if ret == 0 {
-            tracing::warn!("GetSystemFirmwareTable failed to retrieve data");
-            return None;
-        }
-
-        // Parse SMBIOS structures and look for Type 2 (Baseboard)
-        let mut i: usize = 0;
-        while i + 4 <= buf.len() {
-            let stype = buf[i];
-            let length = buf[i + 1] as usize;
-
-            if length < 4 || i + length > buf.len() {
-                break;
-            }
-
-            if stype == 127 {
-                // End-of-table
-                break;
-            }
-
-            // Parse strings following the formatted area
-            let mut strings: Vec<String> = Vec::new();
-            let mut j = i + length;
-            while j < buf.len() {
-                if buf[j] == 0 {
-                    // check for double 0 terminator
-                    if j + 1 < buf.len() && buf[j + 1] == 0 {
-                        j += 2;
-                        break;
-                    } else {
-                        // single zero -> empty string
-                        strings.push(String::new());
-                        j += 1;
-                        continue;
-                    }
-                }
-
-                let start = j;
-                while j < buf.len() && buf[j] != 0 {
-                    j += 1;
-                }
-                if j > start {
-                    if let Ok(s) = std::str::from_utf8(&buf[start..j]) {
-                        strings.push(s.trim().to_string());
-                    } else {
-                        strings.push(String::new());
-                    }
-                }
-                // skip the terminating zero
-                if j < buf.len() && buf[j] == 0 {
-                    j += 1;
-                }
-            }
-
-            if stype == 2 {
-                // Baseboard: offsets for strings follow SMBIOS spec
-                let get_str = |offset: usize| -> String {
-                    if offset < length {
-                        let idx = buf[i + offset] as usize;
-                        if idx > 0 && idx - 1 < strings.len() {
-                            return strings[idx - 1].clone();
-                        }
-                    }
-                    String::new()
-                };
-
-                let manufacturer = get_str(0x04);
-                let product = get_str(0x05);
-                let version = get_str(0x06);
-                let serial = get_str(0x07);
-
-                if !manufacturer.is_empty() || !product.is_empty() {
-                    tracing::info!("SMBIOS baseboard parsed: {} {}", manufacturer, product);
-                    return Some(SmbiosInfo {
-                        manufacturer,
-                        product,
-                        version: if version.is_empty() {
-                            None
-                        } else {
-                            Some(version)
-                        },
-                        serial: if serial.is_empty() {
-                            None
-                        } else {
-                            Some(serial)
-                        },
-                    });
-                }
-            }
-
-            // Move to next structure
-            // j now points to the start of next structure (after double 0)
-            if j == 0 {
-                // safety
-                break;
-            }
-            i = j;
-        }
-
-        tracing::debug!("SMBIOS Type 2 not found in RSMB table");
-        None
+    let size = unsafe { GetSystemFirmwareTable(RSMB, 0, std::ptr::null_mut(), 0) };
+    if size == 0 {
+        tracing::warn!("GetSystemFirmwareTable returned size 0 for RSMB");
+        return None;
     }
 
-    #[cfg(not(target_os = "windows"))]
-    {
-        tracing::debug!("SMBIOS baseboard lookup not implemented for non-Windows OS");
-        None
+    let mut data = vec![0; size as usize];
+    let written = unsafe { GetSystemFirmwareTable(RSMB, 0, data.as_mut_ptr(), size) };
+    if written == 0 {
+        tracing::warn!("GetSystemFirmwareTable failed to retrieve data");
+        return None;
+    }
+    parse_baseboard(data.get(..written as usize)?)
+}
+
+fn parse_baseboard(raw: &[u8]) -> Option<SmbiosInfo> {
+    // RawSMBIOSData starts with four version/method bytes and a DWORD table length.
+    let (header, records) = raw.split_at_checked(8)?;
+    let length = u32::from_le_bytes(header[4..].try_into().ok()?) as usize;
+    let mut table = records.get(..length)?;
+
+    while table.len() >= 4 {
+        let kind = table[0];
+        let len = usize::from(table[1]);
+        if kind == 127 || len < 4 {
+            break;
+        }
+
+        let (fields, rest) = table.split_at_checked(len)?;
+        // A double NUL closes each record's string set, including an empty one.
+        let end = rest.windows(2).position(|pair| pair == [0, 0])?;
+        if kind == 2 {
+            let get = |offset: usize| {
+                let index = fields.get(offset)?.checked_sub(1)?;
+                let bytes = rest[..end].split(|b| *b == 0).nth(index as usize)?;
+                let text = std::str::from_utf8(bytes).ok()?.trim();
+                (!text.is_empty()).then(|| text.to_owned())
+            };
+            let manufacturer = get(4).unwrap_or_default();
+            let product = get(5).unwrap_or_default();
+            if !manufacturer.is_empty() || !product.is_empty() {
+                return Some(SmbiosInfo {
+                    manufacturer,
+                    product,
+                    version: get(6),
+                    serial: get(7),
+                });
+            }
+        }
+        table = &rest[end + 2..];
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw_table(records: &[u8]) -> Vec<u8> {
+        let mut raw = vec![0, 3, 6, 0];
+        raw.extend_from_slice(&(records.len() as u32).to_le_bytes());
+        raw.extend_from_slice(records);
+        raw
+    }
+
+    #[test]
+    fn finds_baseboard_after_bios_record() {
+        let raw =
+            raw_table(b"\x00\x04\0\0BIOS\0\0\x02\x08\x01\0\x01\x02\0\x03 Example \0Model\0ID\0\0");
+        let board = parse_baseboard(&raw).unwrap();
+        assert_eq!(board.manufacturer, "Example");
+        assert_eq!(board.product, "Model");
+        assert_eq!(board.version, None);
+        assert_eq!(board.serial.as_deref(), Some("ID"));
+    }
+
+    #[test]
+    fn ignores_truncated_tables_and_unterminated_strings() {
+        let mut raw = raw_table(b"\x02\x06\0\0\x01\x02Vendor\0Model\0");
+        assert!(parse_baseboard(&raw).is_none());
+        raw.pop();
+        assert!(parse_baseboard(&raw).is_none());
+        assert!(parse_baseboard(&raw[..7]).is_none());
     }
 }

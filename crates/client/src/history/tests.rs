@@ -150,10 +150,65 @@ async fn put(cache: &HistoryCache, day: &DayEntry, offset: u64, bytes: &[u8]) ->
 }
 
 #[tokio::test]
+async fn short_queries_skip_compressed_blocks_but_keep_segment_neighbors() {
+    let (mut day, mut bytes) = header(1, [1; 16]);
+    let (catalog, session_ref) = definitions(&mut bytes);
+    let mut boundaries = vec![bytes.len() as u64];
+    for (seq, offset) in [1, 2, 3, 4, 5, 6, 7, 8, 4, 4, 8, 9].into_iter().enumerate() {
+        bytes.extend(
+            Packet::Block(Block {
+                catalog_version: catalog.version,
+                segment: if seq < 8 { 4 } else { 5 },
+                session_ref,
+                frames: vec![frame(1, seq as u64, offset * 1000)],
+            })
+            .encode(Some(&catalog))
+            .unwrap(),
+        );
+        boundaries.push(bytes.len() as u64);
+    }
+    day.published_through = bytes.len() as u64;
+    let range = (stamp(1, 5000), stamp(1, 6000)).into();
+    let mut index = decode::Decoder::new(&bytes, ::history::FileKind::Day, None).unwrap();
+    index.all(&bytes[HEADER as usize..], None).unwrap();
+    let source = HistorySource::Sealed {
+        day: 1,
+        day_id: day.day_id,
+        current: true,
+    };
+    let skips: Vec<_> = index
+        .skipped_blocks(&decode::Playback::new(range), source)
+        .collect();
+    assert_eq!(
+        skips,
+        [
+            (boundaries[0], boundaries[3]),
+            (boundaries[6], boundaries[8]),
+            (boundaries[11], boundaries[12])
+        ]
+    );
+    let temp = Temp::new();
+    for root in [None, Some(temp.0.clone())] {
+        let cache = test_cache(root, STORE, policy(), true).unwrap();
+        put(&cache, &day, 0, &bytes).await.unwrap();
+        let result = cache.query(range).await.unwrap();
+        assert_eq!(
+            result
+                .samples
+                .iter()
+                .map(|s| s.identity.sample_seq)
+                .collect::<Vec<_>>(),
+            [3, 9, 4, 5, 10]
+        );
+        assert!(result.warnings.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn overview_can_read_cached_days_outside_the_detail_window() {
     let temp = Temp::new();
     let cache = test_cache(Some(temp.0.clone()), STORE, policy(), true).unwrap();
-    for day in [1, 3] {
+    for day in [1, 2, 3] {
         let (entry, head, block) = sealed(day, [day as u8; 16], day as u64);
         put(&cache, &entry, 0, &head).await.unwrap();
         put(&cache, &entry, head.len() as u64, &block)
@@ -171,11 +226,11 @@ async fn overview_can_read_cached_days_outside_the_detail_window() {
             .all(|sample| sample.frame.time_ms >= stamp(3, 0))
     );
     let old = cache
-        .query_overview((stamp(1, 0), stamp(2, 0)).into())
+        .query_overview((stamp(1, 0), stamp(2, 0)).into(), false)
         .await
         .unwrap();
     assert_eq!(old.samples[0].frame.time_ms, stamp(1, 1000));
-    assert_eq!(old.coverage.len(), 2);
+    assert_eq!(old.coverage.len(), 3);
 }
 
 #[tokio::test]
@@ -190,12 +245,12 @@ async fn each_day_resumes_its_own_prefix_and_recovers_interrupted_packet() {
         .await
         .unwrap();
     assert_eq!(
-        cache.offset(old.clone()).await.unwrap(),
-        old_head.len() as u64
+        cache.resume(old.clone()).await.unwrap(),
+        (old_head.len() as u64, true)
     );
     assert_eq!(
-        cache.offset(new.clone()).await.unwrap(),
-        new.published_through
+        cache.resume(new.clone()).await.unwrap(),
+        (new.published_through, true)
     );
     let old_path = temp.0.join(format!("1_{}.rhh", "01".repeat(16)));
     drop(cache);
@@ -204,8 +259,8 @@ async fn each_day_resumes_its_own_prefix_and_recovers_interrupted_packet() {
     fs::write(&old_path, interrupted).unwrap();
     let reopened = test_cache(Some(temp.0.clone()), STORE, policy(), true).unwrap();
     assert_eq!(
-        reopened.offset(old.clone()).await.unwrap(),
-        old_head.len() as u64
+        reopened.resume(old.clone()).await.unwrap(),
+        (old_head.len() as u64, true)
     );
     assert_eq!(
         fs::metadata(&old_path).unwrap().len(),
@@ -216,6 +271,10 @@ async fn each_day_resumes_its_own_prefix_and_recovers_interrupted_packet() {
         .unwrap();
     drop(reopened);
     let offline = test_cache(Some(temp.0.clone()), STORE, policy(), false).unwrap();
+    assert_eq!(
+        offline.latest_cached_sample_ms().await.unwrap(),
+        Some(stamp(2, 1000))
+    );
     let query = offline
         .query((stamp(1, 0), stamp(3, 0)).into())
         .await
@@ -244,11 +303,14 @@ async fn repeated_pages_must_match_and_bad_payload_never_advances() {
         put(&cache, &day, head.len() as u64, &bad).await,
         Err(HistoryError::Format(::history::Error::Checksum))
     ));
-    assert_eq!(cache.offset(day.clone()).await.unwrap(), head.len() as u64);
+    assert_eq!(
+        cache.resume(day.clone()).await.unwrap(),
+        (head.len() as u64, true)
+    );
     put(&cache, &day, head.len() as u64, &block).await.unwrap();
     let (_, other, _) = sealed(1, [3; 16], 1);
     assert!(put(&cache, &day, 0, &other).await.is_err());
-    assert_eq!(cache.offset(day).await.unwrap(), 0);
+    assert_eq!(cache.resume(day).await.unwrap(), (0, true));
     assert!(fs::read_dir(&temp.0).unwrap().any(|e| {
         e.unwrap()
             .path()
@@ -279,7 +341,21 @@ async fn newer_generation_takes_precedence_and_tail_deduplicates_at_seal() {
         .unwrap();
     let (cursor, bytes) = wal(1, [3; 16], &[1, 2]);
     cache.publish_tail(cursor, bytes).await.unwrap();
+    let right = (stamp(1, 2500), stamp(1, 3000)).into();
+    let sealed = cache.query_overview(right, false).await.unwrap();
+    let combined = cache.query_overview(right, true).await.unwrap();
+    assert_eq!(sealed.samples[0].identity.sample_seq, 1);
+    assert_eq!(combined.samples[0].identity.sample_seq, 2);
+    assert!(sealed.tail_ranges.is_empty());
+    assert_eq!(
+        cache.latest_cached_sample_ms().await.unwrap(),
+        Some(stamp(1, 1000))
+    );
     let result = cache.query(range).await.unwrap();
+    assert_eq!(
+        result.tail_ranges,
+        [((stamp(1, 1000), stamp(1, 2001)).into(), cursor)]
+    );
     assert_eq!(result.samples.len(), 2);
     assert_eq!(result.samples[0].identity.sample_seq, 1);
     assert_eq!(
@@ -309,11 +385,96 @@ async fn newer_generation_takes_precedence_and_tail_deduplicates_at_seal() {
     assert_eq!(cache.query(range).await.unwrap().samples.len(), 2);
     cache.commit_tail(next).await.unwrap();
     let after_handoff = cache.query(range).await.unwrap();
+    assert!(after_handoff.tail_ranges.is_empty());
     assert_eq!(after_handoff.samples.len(), 1);
     assert!(matches!(
         after_handoff.samples[0].source,
         HistorySource::Sealed { .. }
     ));
+}
+
+#[tokio::test]
+async fn overview_sweeps_do_not_evict_the_last_viewed_day() {
+    let cache = test_cache(
+        None,
+        STORE,
+        CachePolicy {
+            memory_bytes: 160 * 1024,
+            ..policy()
+        },
+        true,
+    )
+    .unwrap();
+    for day in 1..=3 {
+        let (mut entry, head, block) = sealed(day, [day as u8; 16], day as u64);
+        let padding = Packet::Roll(vec![0; 72 * 1024]).encode(None).unwrap();
+        let bytes = [head, block, padding].concat();
+        entry.published_through = bytes.len() as u64;
+        put(&cache, &entry, 0, &bytes).await.unwrap();
+        if day == 2 {
+            cache
+                .query((stamp(1, 0), stamp(2, 0)).into())
+                .await
+                .unwrap();
+            cache
+                .query_overview((stamp(2, 0), stamp(3, 0)).into(), false)
+                .await
+                .unwrap();
+        }
+    }
+    let result = cache
+        .query((stamp(1, 0), stamp(4, 0)).into())
+        .await
+        .unwrap();
+    assert_eq!(
+        result
+            .coverage
+            .iter()
+            .map(|item| item.day)
+            .collect::<Vec<_>>(),
+        [1, 3]
+    );
+}
+
+#[tokio::test]
+async fn disk_pressure_keeps_old_day_readable_and_resumable_in_memory() {
+    let (old, old_header, old_block) = sealed(1, [1; 16], 1);
+    let (new, new_header, new_block) = sealed(2, [2; 16], 2);
+    let old_bytes = [old_header, old_block].concat();
+    let new_bytes = [new_header, new_block].concat();
+    let config = CachePolicy {
+        retention_bytes: old.published_through.max(new.published_through),
+        ..policy()
+    };
+    for old_first in [true, false] {
+        let temp = Temp::new();
+        let cache = test_cache(Some(temp.0.clone()), STORE, config, true).unwrap();
+        if old_first {
+            put(&cache, &old, 0, &old_bytes).await.unwrap();
+        }
+        put(&cache, &new, 0, &new_bytes).await.unwrap();
+        if !old_first {
+            assert_eq!(cache.resume(old.clone()).await.unwrap(), (0, false));
+            put(&cache, &old, 0, &old_bytes).await.unwrap();
+        }
+        cache.prune().await.unwrap();
+        assert_eq!(
+            cache.resume(old.clone()).await.unwrap(),
+            (old.published_through, false)
+        );
+        assert_eq!(
+            cache.resume(new.clone()).await.unwrap(),
+            (new.published_through, true)
+        );
+        let result = cache
+            .query((stamp(1, 0), stamp(3, 0)).into())
+            .await
+            .unwrap();
+        assert_eq!(result.samples.len(), 2);
+        drop(cache);
+        let offline = test_cache(Some(temp.0.clone()), STORE, config, false).unwrap();
+        assert_eq!(offline.usage().await.unwrap().0, new.published_through);
+    }
 }
 
 #[tokio::test]
@@ -359,7 +520,13 @@ async fn offline_manifest_and_gap_outside_owner_day_survive_server_eviction() {
     drop(cache);
     let offline = test_cache(Some(temp.0.clone()), STORE, policy(), false).unwrap();
     let query = offline.query(range).await.unwrap();
+    assert_eq!(offline.latest_cached_sample_ms().await.unwrap(), None);
     assert_eq!(query.gaps[0].gap, gap);
+    // 缺口本身与视口不相交，且登记日与查询日不同，仍能正确截断边缘阶梯。
+    let near = (gap.from_ms - ADJACENT_MS, gap.from_ms - ADJACENT_MS + 1).into();
+    assert_eq!(offline.query(near).await.unwrap().gaps[0].gap, gap);
+    let far = (gap.from_ms - ADJACENT_MS - 1, gap.from_ms - ADJACENT_MS).into();
+    assert!(offline.query(far).await.unwrap().gaps.is_empty());
     assert_eq!(query.coverage[0].day, 7);
     assert!(!query.coverage[0].current);
     assert_eq!(query.directories[0].age_cutoff_day, Some(9));

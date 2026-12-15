@@ -28,19 +28,19 @@ pub async fn terminate_services(state: &AppState) {
     }
 }
 
-/// 终止 Web 隧道进程（带 5 秒超时后强制 kill）。
-pub async fn terminate_web_tunnel(state: &AppState) {
-    let mut tunnel = state.web_tunnel_process.lock().await;
+/// 终止 frpc 隧道进程（带 5 秒超时后强制 kill）。
+pub async fn terminate_tunnel(state: &AppState) {
+    let mut tunnel = state.tunnel_process.lock().await;
     if let Some(child) = tunnel.as_mut() {
-        tracing::info!("正在终止 Web 隧道进程");
+        tracing::info!("正在终止 frpc 隧道进程");
         if let Err(e) = child.start_kill() {
-            tracing::error!("终止 Web 隧道失败: {}", e);
+            tracing::error!("终止 frpc 隧道失败: {}", e);
         } else {
             match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
-                Ok(Ok(status)) => tracing::info!("Web 隧道退出，状态: {:?}", status),
-                Ok(Err(e)) => tracing::error!("等待 Web 隧道时出错: {}", e),
+                Ok(Ok(status)) => tracing::info!("frpc 隧道退出，状态: {:?}", status),
+                Ok(Err(e)) => tracing::error!("等待 frpc 隧道时出错: {}", e),
                 Err(_) => {
-                    tracing::warn!("Web 隧道未在超时时间内退出，强制终止");
+                    tracing::warn!("frpc 隧道未在超时时间内退出，强制终止");
                     let _ = child.kill().await;
                 }
             }

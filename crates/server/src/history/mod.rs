@@ -17,7 +17,7 @@ use ::history::{Frame, GapReason, Id, Session};
 use retention::Retention;
 pub(crate) use retention::{ClockAckError, DayEvidence, RetentionSnapshot};
 use store::{Activity, ReadState, Store};
-pub(crate) use store::{HistorySnapshot, Page, QueryError, StorageState, TailCursor, atomic_write};
+pub(crate) use store::{HistorySnapshot, Page, QueryError, StorageState, TailCursor};
 
 const QUEUE_LIMIT: usize = 256;
 const RETRY_INTERVAL: Duration = Duration::from_secs(5);
@@ -409,10 +409,10 @@ impl Worker {
 
     fn record(&mut self, sample: Sample) {
         if !self.options.enabled {
-            if let Some(store) = &mut self.store {
-                if let Err(error) = store.ensure_disabled(&sample, self.options.compression_level) {
-                    self.fail(error);
-                }
+            if let Some(store) = &mut self.store
+                && let Err(error) = store.ensure_disabled(&sample, self.options.compression_level)
+            {
+                self.fail(error);
             }
             return;
         }
@@ -468,22 +468,23 @@ impl Worker {
     }
 
     fn configure(&mut self, options: RecorderOptions) {
-        if self.options.enabled && !options.enabled {
-            if let Some(store) = &mut self.store {
-                if let Err(error) = store
-                    .flush_losses(
-                        options.compression_level,
-                        self.overrun.as_ref(),
-                        self.failed.as_ref(),
-                    )
-                    .and_then(|()| store.stop_recording(options.compression_level))
-                {
-                    self.fail(error);
-                } else {
-                    self.overrun = None;
-                    self.failed = None;
-                    self.invalid_time = None;
-                }
+        if self.options.enabled
+            && !options.enabled
+            && let Some(store) = &mut self.store
+        {
+            if let Err(error) = store
+                .flush_losses(
+                    options.compression_level,
+                    self.overrun.as_ref(),
+                    self.failed.as_ref(),
+                )
+                .and_then(|()| store.stop_recording(options.compression_level))
+            {
+                self.fail(error);
+            } else {
+                self.overrun = None;
+                self.failed = None;
+                self.invalid_time = None;
             }
         }
         self.options = options;

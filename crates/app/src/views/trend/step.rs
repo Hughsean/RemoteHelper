@@ -1,4 +1,5 @@
 use gpui_kit::*;
+use std::cell::{RefCell, RefMut};
 
 /// 折桶周期，以及该桶中当前连续有效片段的覆盖时长。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,43 +34,15 @@ impl PlotPoint {
 pub(super) struct StepRun {
     points: Vec<PlotPoint>,
     end: i64,
-    inclusive_end: bool,
 }
 
 impl StepRun {
     pub(super) fn new(points: Vec<PlotPoint>, end: i64) -> Self {
-        Self {
-            points,
-            end,
-            inclusive_end: false,
-        }
-    }
-
-    /// 兼容只有采样时刻、没有尾点周期的输入：保留尾点，但不向未来延伸。
-    pub(super) fn include_terminal(runs: &mut Vec<Self>, point: PlotPoint) {
-        if let Some(run) = runs.last_mut().filter(|run| run.end == point.at) {
-            let last = &run.points[run.points.len() - 1];
-            // 尾点没有覆盖权重；若仍在同一桶，保留这一桶已算出的均值。
-            let same_bucket = last.reading.mean.is_some_and(|mean| {
-                let bucket = i128::from(mean.bucket_ms);
-                i128::from(last.at).div_euclid(bucket) == i128::from(point.at).div_euclid(bucket)
-            });
-            if !same_bucket {
-                run.points.push(point);
-            }
-            run.inclusive_end = true;
-        } else {
-            runs.push(Self {
-                points: vec![point],
-                end: point.at,
-                inclusive_end: true,
-            });
-        }
+        Self { points, end }
     }
 
     fn ends_before(&self, at: f64) -> bool {
-        let end = self.end as f64;
-        end < at || (!self.inclusive_end && end == at)
+        self.end as f64 <= at
     }
 
     pub(super) fn peak_in(runs: &[Self], (start, end): (f64, f64)) -> Option<f32> {
@@ -103,15 +76,62 @@ pub(super) fn value_y(bounds: Bounds<Pixels>, value: f32) -> Pixels {
     bounds.bottom() - inset - (bounds.size.height - inset * 2.) * value
 }
 
-pub(super) fn paint_steps(
-    runs: &[StepRun],
+/// 输入序列在聚合后只读。随数据一起替换缓存，保留每条曲线最近一次的几何形状。
+#[derive(Default)]
+pub(super) struct StepSeries {
+    runs: Vec<StepRun>,
+    cached: RefCell<Option<(Projection, Geometry)>>,
+}
+
+impl StepSeries {
+    pub(super) fn new(runs: Vec<StepRun>) -> Self {
+        Self {
+            runs,
+            cached: RefCell::default(),
+        }
+    }
+
+    pub(super) fn peak_in(&self, time: (f64, f64)) -> Option<f32> {
+        StepRun::peak_in(&self.runs, time)
+    }
+
+    pub(super) fn reading_at(&self, at: f64) -> Option<StepReading> {
+        StepRun::reading_at(&self.runs, at)
+    }
+
+    fn geometry(&self, projection: Projection) -> RefMut<'_, Geometry> {
+        RefMut::map(self.cached.borrow_mut(), |cached| {
+            if cached.as_ref().is_some_and(|(key, _)| *key != projection) {
+                *cached = None;
+            }
+            let (_, geometry) =
+                cached.get_or_insert_with(|| (projection, build_geometry(&self.runs, projection)));
+            geometry
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Projection {
     time: (f64, f64),
     bounds: Bounds<Pixels>,
-    color: Hsla,
     overview: bool,
     axis_top: f32,
-    window: &mut Window,
-) {
+}
+
+struct Geometry {
+    area: Option<Path>,
+    line: Option<Path>,
+    dots: Vec<Point<Pixels>>,
+}
+
+fn build_geometry(runs: &[StepRun], projection: Projection) -> Geometry {
+    let Projection {
+        time,
+        bounds,
+        overview,
+        axis_top,
+    } = projection;
     let (start, end) = time;
     let position = |at: f64, value: f32| {
         point(
@@ -122,6 +142,7 @@ pub(super) fn paint_steps(
 
     let mut line = PathBuilder::stroke(px(if overview { 1. } else { 1.6 }));
     let mut area = PathBuilder::fill();
+    let mut dots = Vec::new();
     let first_run = runs.partition_point(|run| run.ends_before(start));
     for run in &runs[first_run..] {
         let points = &run.points;
@@ -137,17 +158,7 @@ pub(super) fn paint_steps(
         let mut value = points[first].reading.value;
         let initial = position(from, value);
         if from == to {
-            let radius = px(if overview { 1. } else { 2. });
-            window.paint_quad(
-                fill(
-                    Bounds::new(
-                        initial - point(radius, radius),
-                        size(radius * 2., radius * 2.),
-                    ),
-                    color,
-                )
-                .corner_radii(radius),
-            );
+            dots.push(initial);
             continue;
         }
 
@@ -171,17 +182,73 @@ pub(super) fn paint_steps(
         area.line_to(position(from, 0.));
         area.close();
     }
-    if let Ok(path) = area.build() {
-        window.paint_path(path, color.opacity(if overview { 0.09 } else { 0.05 }));
+    Geometry {
+        area: area.build().ok(),
+        line: line.build().ok(),
+        dots,
     }
-    if let Ok(path) = line.build() {
-        window.paint_path(path, color);
+}
+
+pub(super) fn paint_steps(
+    series: &StepSeries,
+    time: (f64, f64),
+    bounds: Bounds<Pixels>,
+    color: Hsla,
+    overview: bool,
+    axis_top: f32,
+    window: &mut Window,
+) {
+    let projection = Projection {
+        time,
+        bounds,
+        overview,
+        axis_top,
+    };
+    // GPUI Path 在逻辑像素下共享曲线数据，颜色和缩放在绘制时应用。
+    let geometry = series.geometry(projection);
+    let radius = px(if overview { 1. } else { 2. });
+    for &dot in &geometry.dots {
+        window.paint_quad(
+            fill(
+                Bounds::new(dot - point(radius, radius), size(radius * 2., radius * 2.)),
+                color,
+            )
+            .corner_radii(radius),
+        );
+    }
+    if let Some(path) = &geometry.area {
+        window.paint_path(
+            path.clone(),
+            color.opacity(if overview { 0.09 } else { 0.05 }),
+        );
+    }
+    if let Some(path) = &geometry.line {
+        window.paint_path(path.clone(), color);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{PlotPoint, StepRun};
+    use super::{PlotPoint, Projection, StepRun, StepSeries};
+    use gpui_kit::{Bounds, point, px, size};
+
+    #[test]
+    fn cached_steps_track_window_bounds_and_axis_changes() {
+        let series = StepSeries::new(vec![StepRun::new(vec![PlotPoint::raw(50, 0.5)], 51)]);
+        let mut view = Projection {
+            time: (0., 50.),
+            bounds: Bounds::new(point(px(0.), px(0.)), size(px(100.), px(100.))),
+            axis_top: 1.,
+            overview: false,
+        };
+        assert_eq!(series.geometry(view).dots, [point(px(100.), px(50.))]);
+        view.axis_top = 0.5;
+        assert_eq!(series.geometry(view).dots[0].y, px(1.));
+        view.bounds.size.width = px(200.);
+        assert_eq!(series.geometry(view).dots[0].x, px(200.));
+        view.time = (51., 100.);
+        assert!(series.geometry(view).dots.is_empty());
+    }
 
     #[test]
     fn peak_uses_visible_steps_and_the_left_edge_carry_in() {

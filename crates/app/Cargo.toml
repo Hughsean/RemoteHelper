@@ -1,36 +1,28 @@
 [package]
 name = "App"
-version = "3.0.0"
+version.workspace = true
 edition.workspace = true
 authors.workspace = true
-
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+license.workspace = true
+publish.workspace = true
 
 [dependencies]
-
-# 与服务器通信的客户端库
 client.workspace = true
 common.workspace = true
 history.workspace = true
 
-# 异步运行时
-tokio.workspace = true
-tokio.features = ["full"]
-
-# 序列化
+dirs.workspace = true
+gpui-kit.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tracing.workspace = true
-
-# 系统工具
-dirs.workspace = true
 time.workspace = true
-gpui-kit.workspace = true
+tokio.workspace = true
+tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle.workspace = true
-windows.workspace = true
-windows.features = [
+windows-sys.workspace = true
+windows-sys.features = [
   "Wdk_System_SystemServices",
   "Win32_Graphics_Dwm",
   "Win32_System_SystemInformation",

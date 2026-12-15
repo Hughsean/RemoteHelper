@@ -18,29 +18,29 @@ struct Palette {
 }
 
 const DARK: Palette = Palette {
-    background: 0x202020,
-    ink: 0xf1f2f6,
-    muted_ink: 0xa9adbb,
-    accent: 0x5ac3f6,
-    on_accent: 0x082537,
-    flyout: 0x292b31,
+    background: 0x10151e,
+    ink: 0xeff4fc,
+    muted_ink: 0xa8b5c9,
+    accent: 0x86b4ff,
+    on_accent: 0x0b2347,
+    flyout: 0x222c3b,
     success: 0x63d598,
     danger: 0xff8275,
     on_danger: 0x35120d,
-    metrics: [0x53cdef, 0xa698fb, 0xf887ad],
+    metrics: [0x78acff, 0x56d9bf, 0xc09bff],
 };
 
 const LIGHT: Palette = Palette {
-    background: 0xf3f3f4,
-    ink: 0x202127,
-    muted_ink: 0x575c69,
-    accent: 0x075fae,
+    background: 0xeff3f9,
+    ink: 0x182438,
+    muted_ink: 0x52647c,
+    accent: 0x215bc8,
     on_accent: 0xffffff,
-    flyout: 0xfafafd,
+    flyout: 0xffffff,
     success: 0x167746,
     danger: 0xb82621,
     on_danger: 0xffffff,
-    metrics: [0x08769f, 0x6248d2, 0xb82f63],
+    metrics: [0x2463d4, 0x007f72, 0x8246ce],
 };
 
 pub(crate) fn install_window_surface(cx: &mut App) {
@@ -103,10 +103,14 @@ fn apply(mode: ThemeMode, cx: &mut App) {
     let transparent = Hsla::transparent_black();
     let ink = color(palette.ink);
     let accent = color(palette.accent);
-    let layer = white().opacity(if dark { 0.043 } else { 0.50 });
+    let layer = if dark {
+        color(0x1d2736).opacity(0.86)
+    } else {
+        white().opacity(0.88)
+    };
     let hover = contrast.opacity(if dark { 0.075 } else { 0.055 });
     let pressed = contrast.opacity(if dark { 0.11 } else { 0.085 });
-    let stroke = contrast.opacity(if dark { 0.12 } else { 0.11 });
+    let stroke = ink.opacity(if dark { 0.105 } else { 0.115 });
 
     Theme::update(cx, |theme| {
         theme.notification.placement = Anchor::BottomRight;
@@ -120,12 +124,17 @@ fn apply(mode: ThemeMode, cx: &mut App) {
         colors.group_box = layer;
         colors.group_box_foreground = ink;
         colors.border = stroke;
-        colors.input = contrast.opacity(if dark { 0.16 } else { 0.15 });
+        colors.input = ink.opacity(0.20);
         colors.ring = accent;
         colors.primary = accent;
         colors.primary_foreground = color(palette.on_accent);
         colors.primary_hover = accent.blend(contrast.opacity(0.10));
         colors.primary_active = accent.blend(contrast.opacity(0.18));
+        // Kit 1.0 的实心按钮单独使用 button_* 色值。
+        colors.button_primary = accent;
+        colors.button_primary_foreground = colors.primary_foreground;
+        colors.button_primary_hover = colors.primary_hover;
+        colors.button_primary_active = colors.primary_active;
         colors.secondary = white().opacity(if dark { 0.064 } else { 0.67 });
         colors.secondary_foreground = ink;
         colors.secondary_hover = colors.secondary.blend(hover);
@@ -157,8 +166,12 @@ fn apply(mode: ThemeMode, cx: &mut App) {
         colors.danger_foreground = color(palette.on_danger);
         colors.danger_hover = colors.danger.blend(contrast.opacity(0.10));
         colors.danger_active = colors.danger.blend(contrast.opacity(0.18));
+        colors.button_danger = colors.danger;
+        colors.button_danger_foreground = colors.danger_foreground;
+        colors.button_danger_hover = colors.danger_hover;
+        colors.button_danger_active = colors.danger_active;
         [colors.chart_1, colors.chart_2, colors.chart_3] = palette.metrics.map(color);
-        colors.chart_grid = contrast.opacity(0.09);
+        colors.chart_grid = ink.opacity(0.105);
     });
 }
 
@@ -168,9 +181,9 @@ fn window_tint(cx: &App) -> Hsla {
     let opacity = if window_background(cx) == WindowBackgroundAppearance::Opaque {
         1.
     } else if theme.is_dark() {
-        0.26
+        0.64
     } else {
-        0.39
+        0.87
     };
     theme.background.opacity(opacity)
 }
@@ -190,7 +203,7 @@ pub(crate) fn supports_frosted() -> bool {
 #[cfg(target_os = "windows")]
 fn native_background() -> WindowBackgroundAppearance {
     use std::{mem::size_of, sync::OnceLock};
-    use windows::{
+    use windows_sys::{
         Wdk::System::SystemServices::RtlGetVersion,
         Win32::System::SystemInformation::OSVERSIONINFOW,
     };
@@ -208,7 +221,7 @@ fn native_background() -> WindowBackgroundAppearance {
             ..Default::default()
         };
         // RtlGetVersion 写入按 dwOSVersionInfoSize 初始化的结构。
-        if !unsafe { RtlGetVersion(&mut version) }.is_ok() {
+        if unsafe { RtlGetVersion(&mut version) } < 0 {
             return WindowBackgroundAppearance::Opaque;
         }
         match version.dwBuildNumber {
@@ -223,8 +236,7 @@ fn native_background() -> WindowBackgroundAppearance {
 #[cfg(target_os = "windows")]
 fn apply_desktop_backdrop(window: &Window, appearance: WindowBackgroundAppearance) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows::Win32::{
-        Foundation::HWND,
+    use windows_sys::Win32::{
         Graphics::Dwm::{
             DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
             DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
@@ -241,7 +253,7 @@ fn apply_desktop_backdrop(window: &Window, appearance: WindowBackgroundAppearanc
     let RawWindowHandle::Win32(handle) = handle.as_raw() else {
         return;
     };
-    let hwnd = HWND(handle.hwnd.get() as *mut _);
+    let hwnd = handle.hwnd.get() as *mut _;
     let acrylic = appearance == WindowBackgroundAppearance::MicaBackdrop;
     let material = if acrylic {
         DWMSBT_TRANSIENTWINDOW
@@ -257,13 +269,14 @@ fn apply_desktop_backdrop(window: &Window, appearance: WindowBackgroundAppearanc
     };
     // HWND 来自仍存活的 GPUI 窗口，传入的材质和边距只在调用期间读取。
     unsafe {
-        if let Err(error) = DwmSetWindowAttribute(
+        let result = DwmSetWindowAttribute(
             hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
+            DWMWA_SYSTEMBACKDROP_TYPE as u32,
             std::ptr::from_ref(&material).cast(),
             std::mem::size_of_val(&material) as u32,
-        ) {
-            tracing::debug!(%error, "无法设置 DWM 窗口材质");
+        );
+        if result < 0 {
+            tracing::debug!(hresult = %format_args!("{result:#x}"), "无法设置 DWM 窗口材质");
             if acrylic {
                 window.set_background_appearance(WindowBackgroundAppearance::Blurred);
             }

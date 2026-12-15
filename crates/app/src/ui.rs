@@ -5,7 +5,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::StyledExt;
 use gpui_kit::component::{
     ActiveTheme, Icon,
-    button::{Button, ButtonCustomVariant, ButtonVariant},
+    button::{ButtonCustomVariant, ButtonVariant},
     tooltip::Tooltip,
     v_flex,
 };
@@ -41,7 +41,10 @@ impl Render for ConnectionStatus {
             .role(gpui_kit::accesskit::Role::Status)
             .aria_label(label)
             .flex()
-            .size(px(28.))
+            .h(px(28.))
+            .gap_1p5()
+            .text_xs()
+            .text_color(theme.muted_foreground)
             .items_center()
             .justify_center()
             .child(
@@ -54,7 +57,7 @@ impl Render for ConnectionStatus {
                     .bg(color.opacity(0.15))
                     .child(div().size(px(8.)).rounded_full().bg(color)),
             )
-            .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+            .child(label)
     }
 }
 
@@ -79,52 +82,34 @@ pub(crate) fn trend_title() -> impl IntoElement {
         })
 }
 
-/// 顶部导航标签：激活时在下方画一条强调色短线。
-pub(crate) fn page_tab(active: bool, button: Button, cx: &App) -> Div {
-    v_flex()
-        .relative()
-        .h_full()
-        .items_center()
-        .justify_center()
-        .child(button)
-        .children(active.then(|| {
-            div()
-                .absolute()
-                .bottom_0()
-                .w(px(18.))
-                .h(px(2.))
-                .rounded_full()
-                .bg(cx.theme().primary)
-        }))
-}
-
 /// 导航按钮配色：激活时用强调色，否则是幽灵按钮。
 pub(crate) fn nav_variant(active: bool, cx: &App) -> ButtonVariant {
     if active {
         let accent = cx.theme().primary;
         ButtonVariant::Custom(
             ButtonCustomVariant::new(cx)
-                .color(accent.opacity(0.14))
+                // Kit 1.0 会把自定义按钮的静止底色再混入 80% 透明色。
+                .color(accent.opacity(0.65))
                 .foreground(accent)
-                .hover(accent.opacity(0.24))
-                .active(accent.opacity(0.30)),
+                .hover(accent.opacity(0.18))
+                .active(accent.opacity(0.23)),
         )
     } else {
         ButtonVariant::Ghost
     }
 }
 
-pub(crate) fn brand_mark(cx: &App) -> Div {
-    let accent = cx.theme().primary;
+pub(crate) fn brand_mark(size: f32, cx: &App) -> Div {
     div()
-        .size(px(44.))
-        .rounded_lg()
+        .size(px(size))
+        .flex_shrink_0()
+        .rounded(px(size * 0.26))
         .flex()
         .items_center()
         .justify_center()
-        .bg(accent.opacity(0.14))
-        .text_color(accent)
-        .child(Icon::from(IconName::Activity).size(px(20.)))
+        .bg(cx.theme().primary)
+        .text_color(cx.theme().primary_foreground)
+        .child(Icon::from(IconName::Activity).size(px(size * 0.62)))
 }
 
 pub(crate) fn panel(cx: &App) -> Div {
@@ -132,7 +117,7 @@ pub(crate) fn panel(cx: &App) -> Div {
         .min_w_0()
         .gap_3()
         .p_3()
-        .rounded_md()
+        .rounded(px(12.))
         .border_1()
         .border_color(cx.theme().border)
         .bg(cx.theme().group_box)

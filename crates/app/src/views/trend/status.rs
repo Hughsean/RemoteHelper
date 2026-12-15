@@ -33,7 +33,7 @@ impl Colors {
 pub(super) fn duration(ms: u64) -> String {
     match ms {
         0..=999 => format!("{ms} 毫秒"),
-        1_000..=59_999 if ms % 1_000 != 0 => format!("{:.3} 秒", ms as f64 / 1_000.),
+        1_000..=59_999 if !ms.is_multiple_of(1_000) => format!("{:.3} 秒", ms as f64 / 1_000.),
         1_000..=59_999 => format!("{} 秒", ms / 1_000),
         60_000..=3_599_999 => format!("{} 分 {} 秒", ms / 60_000, ms / 1_000 % 60),
         3_600_000..=86_399_999 => format!("{} 小时 {} 分", ms / 3_600_000, ms / 60_000 % 60),
@@ -58,7 +58,7 @@ fn reason(reason: GapReason) -> &'static str {
 
 fn sync_label(status: Option<&SyncStatus>) -> &'static str {
     match status {
-        Some(SyncStatus::Failed { reason, .. }) if reason == "离线查看" => "离线 · 尚未同步",
+        Some(SyncStatus::Offline) => "本地无缓存",
         Some(SyncStatus::Failed { .. }) => "同步失败",
         Some(SyncStatus::InProgress) => "正在同步",
         _ => "尚未同步",
@@ -107,6 +107,18 @@ pub(super) fn annotation(
     })
 }
 
+fn visible_bands(bands: &[Band], start: f64, end: f64) -> &[Band] {
+    let first = bands.partition_point(|band| band.range.to as f64 <= start);
+    let remaining = &bands[first..];
+    &remaining[..remaining.partition_point(|band| band.range.from as f64 <= end)]
+}
+
+fn visible_marks(marks: &[Mark], start: f64, end: f64) -> &[Mark] {
+    let first = marks.partition_point(|mark| (mark.at as f64) < start);
+    let remaining = &marks[first..];
+    &remaining[..remaining.partition_point(|mark| mark.at as f64 <= end)]
+}
+
 pub(super) fn legend(
     bands: &[Band],
     marks: &[Mark],
@@ -117,19 +129,14 @@ pub(super) fn legend(
     muted: Hsla,
 ) -> AnyElement {
     let mut present = [false; 3];
-    for band in bands
-        .iter()
-        .filter(|band| band.range.from as f64 <= end && band.range.to as f64 > start)
-    {
+    for band in visible_bands(bands, start, end) {
         present[match band.kind {
             BandKind::Gap { .. } => 0,
             BandKind::Sync => 1,
             BandKind::Expired { .. } => 2,
         }] = true;
     }
-    let visible_mark = marks
-        .iter()
-        .any(|mark| start <= mark.at as f64 && mark.at as f64 <= end);
+    let visible_mark = !visible_marks(marks, start, end).is_empty();
     let label = |word, symbol, color| {
         h_flex()
             .gap_1()
@@ -145,7 +152,7 @@ pub(super) fn legend(
         .children(present[0].then(|| label("记录空缺", "╱╱", colors.gap)))
         .children(
             (present[1] || matches!(status, SyncStatus::Failed { .. }))
-                .then(|| label(sync_label(Some(status)), "⠿", colors.sync)),
+                .then(|| label(sync_label(Some(status)), "▦", colors.sync)),
         )
         .children(present[2].then(|| label("已过保留范围", "▬", colors.expired)))
         .children(visible_mark.then(|| label("时钟变化", "┆", colors.mark)))
@@ -162,10 +169,8 @@ pub(super) fn paint_bands(
 ) {
     let span = (end - start).max(1.);
     let width = f32::from(bounds.size.width);
-    let height = f32::from(bounds.size.height);
-    let mut stripes = PathBuilder::stroke(px(1.));
-    let mut dots = PathBuilder::stroke(px(1.5));
-    for band in bands {
+    let scale = window.scale_factor();
+    for band in visible_bands(bands, start, end) {
         let left = (((band.range.from as f64 - start) / span) as f32 * width).max(0.);
         let right = (((band.range.to as f64 - start) / span) as f32 * width).min(width);
         if left >= right {
@@ -174,32 +179,29 @@ pub(super) fn paint_bands(
         let pos = |x, y| point(bounds.left() + px(x), bounds.top() + px(y));
         let rect = Bounds::new(pos(left, 0.), size(px(right - left), bounds.size.height));
         match band.kind {
-            BandKind::Gap { .. } => {
-                window.paint_quad(fill(rect, colors.gap.opacity(0.09)));
-                // 斜线锚定画布网格，只沿带的矩形边界裁切，不覆盖邻接读数。
-                let mut line = left - left.rem_euclid(8.);
-                while line <= right + height {
-                    let top = (line - right).max(0.);
-                    let bottom = (line - left).min(height);
-                    if bottom > top {
-                        stripes.move_to(pos(line - top, top));
-                        stripes.line_to(pos(line - bottom, bottom));
-                    }
-                    line += 8.;
-                }
-            }
-            BandKind::Sync => {
-                window.paint_quad(fill(rect, colors.sync.opacity(0.06)));
-                let mut x = (left / 7.).ceil() * 7. + 1.;
-                while x + 1. < right {
-                    let mut y = 4.;
-                    while y < height {
-                        dots.move_to(pos(x, y));
-                        dots.line_to(pos(x + 1., y));
-                        y += 7.;
-                    }
-                    x += 7.;
-                }
+            BandKind::Gap { .. } | BandKind::Sync => {
+                // 两种底纹的周期都是 8 个逻辑像素，锚定画布而非随采样移动的左边界。
+                // 仅向左补足到一整个周期并裁切，避免为每个点或斜线构建独立路径。
+                let origin = left - left.rem_euclid(8.);
+                let tile = Bounds::new(
+                    pos(origin, 0.),
+                    size(px(right - origin), bounds.size.height),
+                );
+                let (base, pattern) = if band.kind == BandKind::Sync {
+                    (
+                        colors.sync.opacity(0.05),
+                        checkerboard(colors.sync.opacity(0.06), 4. * scale),
+                    )
+                } else {
+                    (
+                        colors.gap.opacity(0.09),
+                        pattern_slash(colors.gap.opacity(0.36), scale, 7. * scale),
+                    )
+                };
+                window.paint_quad(fill(rect, base));
+                window.with_content_mask(Some(ContentMask { bounds: rect }), |window| {
+                    window.paint_quad(fill(tile, pattern));
+                });
             }
             BandKind::Expired { .. } => {
                 window.paint_quad(fill(rect, colors.expired.opacity(0.15)));
@@ -212,12 +214,6 @@ pub(super) fn paint_bands(
             }
         }
     }
-    if let Ok(path) = stripes.build() {
-        window.paint_path(path, colors.gap.opacity(0.36));
-    }
-    if let Ok(path) = dots.build() {
-        window.paint_path(path, colors.sync.opacity(0.43));
-    }
 }
 
 pub(super) fn paint_marks(
@@ -227,11 +223,12 @@ pub(super) fn paint_marks(
     colors: Colors,
     window: &mut Window,
 ) {
+    let marks = visible_marks(marks, start, end);
+    if marks.is_empty() {
+        return;
+    }
     let mut lines = PathBuilder::stroke(px(1.)).dash_array(&[px(4.), px(2.)]);
-    for mark in marks
-        .iter()
-        .filter(|mark| start <= mark.at as f64 && mark.at as f64 <= end)
-    {
+    for mark in marks {
         let x = bounds.left()
             + bounds.size.width * ((mark.at as f64 - start) / (end - start).max(1.)) as f32;
         lines.move_to(point(x, bounds.top()));
@@ -239,5 +236,27 @@ pub(super) fn paint_marks(
     }
     if let Ok(path) = lines.build() {
         window.paint_path(path, colors.mark.opacity(0.8));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Band, BandKind, Mark, visible_bands, visible_marks};
+
+    #[test]
+    fn bands_have_exclusive_ends_and_marks_include_both_window_edges() {
+        let bands = [0, 10, 20, 30].map(|at| Band {
+            range: (at, at + 10).into(),
+            kind: BandKind::Sync,
+        });
+        let marks = [0, 10, 20, 30].map(|at| Mark {
+            at,
+            rollback: false,
+        });
+        assert_eq!(visible_bands(&bands, 10., 20.), &bands[1..3]);
+        assert_eq!(visible_marks(&marks, 10., 20.), &marks[1..3]);
+        assert_eq!(visible_bands(&bands, 10.5, 19.5), &bands[1..2]);
+        assert!(visible_marks(&marks, 10.5, 19.5).is_empty());
+        assert!(visible_bands(&bands, 40., 50.).is_empty());
     }
 }

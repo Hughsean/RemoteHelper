@@ -3,6 +3,7 @@ pub mod history_api;
 pub mod keys;
 pub mod logging;
 pub mod server_auth;
+pub mod storage;
 pub mod transport;
 use serde::{Deserialize, Serialize};
 
@@ -10,21 +11,11 @@ use serde::{Deserialize, Serialize};
 pub enum Handshake {
     ClientHello {
         public_key: String,
-        #[serde(
-            default,
-            skip_serializing_if = "Vec::is_empty",
-            deserialize_with = "server_auth::decode_versions"
-        )]
-        history_versions: Vec<u16>,
+        version: u16,
     },
     ServerHello {
         public_key: String,
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "server_auth::decode_proof"
-        )]
-        history: Option<server_auth::ServerProof>,
+        proof: server_auth::ServerProof,
     },
 }
 
@@ -32,10 +23,6 @@ pub enum Handshake {
 pub enum Request {
     GetChallenge,
     Login {
-        public_key: String,
-        signature: String,
-    },
-    LoginHistory {
         public_key: String,
         signature: String,
     },
@@ -77,7 +64,7 @@ pub enum Response {
     History(history_api::HistoryResponse),
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Serialize, Deserialize, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SampleIdentity {
     pub session_id: [u8; 16],
     pub sample_seq: u64,
@@ -86,14 +73,8 @@ pub struct SampleIdentity {
 #[derive(Debug, Serialize, Deserialize, Default, Clone)]
 pub struct SystemInfo {
     pub timestamp: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sample_identity: Option<SampleIdentity>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub period_ms: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub network_tx_speed_valid: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub network_rx_speed_valid: Option<bool>,
+    pub sample_identity: SampleIdentity,
+    pub period_ms: u32,
     pub cpu_usage: f32,
     pub memory_usage: u64,
     pub total_memory: u64,
@@ -104,49 +85,25 @@ pub struct SystemInfo {
     pub cpu_model: String,
     pub gpu_model: Option<String>,
     /// GPU 温度（摄氏度），如不可用则为 None
-    #[serde(default)]
     pub gpu_temperature: Option<f32>,
     /// GPU 功率（瓦特），如不可用则为 None
-    #[serde(default)]
     pub gpu_power_watts: Option<f32>,
     /// CPU 包温（摄氏度），如不可用则为 None
-    #[serde(default)]
     pub cpu_temperature: Option<f32>,
     /// CPU 封装功率（瓦特），如不可用则为 None
-    #[serde(default)]
     pub cpu_package_power: Option<f32>,
-    #[serde(default)]
     pub network_tx_bytes: u64,
-    #[serde(default)]
     pub network_rx_bytes: u64,
-    #[serde(default)]
-    pub network_tx_speed: u64,
-    #[serde(default)]
-    pub network_rx_speed: u64,
+    pub network_tx_speed: Option<u64>,
+    pub network_rx_speed: Option<u64>,
 }
 
-#[derive(Debug, Serialize, Deserialize, Default, Clone)]
+#[derive(Debug, Serialize, Deserialize, Default, Clone, PartialEq, Eq)]
 pub struct ServiceInfo {
     pub id: usize,
     pub description: String,
     pub running: bool,
     pub pid: Option<u32>,
-}
-
-impl PartialEq for SystemInfo {
-    fn eq(&self, other: &Self) -> bool {
-        match (self.sample_identity, other.sample_identity) {
-            (Some(a), Some(b)) => a == b,
-            (None, None) => self.timestamp == other.timestamp,
-            _ => false,
-        }
-    }
-}
-
-impl PartialEq for ServiceInfo {
-    fn eq(&self, other: &Self) -> bool {
-        self.id == other.id && self.pid == other.pid
-    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

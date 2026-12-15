@@ -1,27 +1,29 @@
 [package]
 name = "common"
-version="1.0.0"
+version = "1.0.0"
 authors.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [dependencies]
 aes-gcm.workspace = true
 anyhow.workspace = true
+argon2.workspace = true
 base64.workspace = true
 ed25519-dalek.workspace = true
-hmac.workspace = true
 rand.workspace = true
-rand_core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 time.workspace = true
 x25519-dalek.workspace = true
 
-tokio.workspace = true
-tokio.features = ["io-util"]
+tokio = { workspace = true, features = ["io-util"] }
 
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }

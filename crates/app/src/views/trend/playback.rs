@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
-use client::history::{HistoryQuery, HistorySample, HistorySource};
+use client::history::{HistoryQuery, HistorySample, HistorySource, SyncStatus};
 use common::{
     SampleIdentity,
     history_api::{DirectoryEntry, Id, TimeRange},
@@ -18,13 +18,49 @@ const LIVE: u8 = 0;
 mod tests;
 
 #[derive(Clone, Copy)]
-pub(super) struct LivePoint {
+pub(crate) struct LivePoint {
     pub(super) at: i64,
-    pub(super) identity: Option<SampleIdentity>,
+    pub(super) identity: SampleIdentity,
     pub(super) period: i64,
     pub(super) values: [Option<f32>; 3],
     pub(super) epoch: u64,
     pub(super) rollback: bool,
+}
+
+impl LivePoint {
+    pub(crate) fn new(
+        at: i64,
+        identity: SampleIdentity,
+        period_ms: u32,
+        values: [Option<f32>; 3],
+    ) -> Self {
+        Self {
+            at,
+            identity,
+            period: i64::from(period_ms),
+            values: values.map(|value| {
+                value
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.clamp(0., 100.) / 100.)
+            }),
+            epoch: 0,
+            rollback: false,
+        }
+    }
+
+    /// 同一采样会话按序号去重。时钟回拨或会话更换时另起一段。
+    pub(super) fn append_to(mut self, live: &mut VecDeque<Self>) -> bool {
+        if let Some(last) = live.back() {
+            let same_session = self.identity.session_id == last.identity.session_id;
+            if same_session && self.identity.sample_seq <= last.identity.sample_seq {
+                return false;
+            }
+            self.rollback = self.at < last.at;
+            self.epoch = last.epoch + u64::from(self.rollback || !same_session);
+        }
+        live.push_back(self);
+        true
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -33,7 +69,7 @@ struct Segment(u64, u64);
 #[derive(Clone, Copy)]
 struct Point {
     at: i64,
-    identity: Option<SampleIdentity>,
+    identity: SampleIdentity,
     period: i64,
     values: [Option<f32>; 3],
     segment: Segment,
@@ -64,7 +100,7 @@ impl From<&HistorySample> for Point {
         let percent = |v: f64| (v / 100.0).clamp(0., 1.) as f32;
         Self {
             at: sample.frame.time_ms,
-            identity: Some(sample.identity),
+            identity: sample.identity,
             period: i64::from(sample.frame.period_ms),
             values: [
                 cells[0].map(percent),
@@ -115,8 +151,8 @@ pub(in crate::views) struct Playback {
     marks: Vec<Mark>,
     pub(super) extent: Option<TimeRange>,
     pub(super) latest: Option<i64>,
-    pub(super) count: usize,
-    pub(super) status: client::history::SyncStatus,
+    segments: Vec<std::ops::Range<usize>>,
+    pub(super) status: SyncStatus,
     pub(super) truncated: bool,
 }
 
@@ -257,7 +293,16 @@ impl Playback {
         }
 
         let mut points: Vec<_> = query.samples.iter().map(Point::from).collect();
-        points.sort_unstable_by_key(|point| point.at);
+        points.sort_unstable_by_key(|point| (point.segment, point.at));
+        let mut start = 0;
+        let segment_ranges = points
+            .chunk_by(|a, b| a.segment == b.segment)
+            .map(|chunk| {
+                let from = start;
+                start += chunk.len();
+                from..start
+            })
+            .collect();
         let mut segments = BTreeMap::<u64, i64>::new();
         let mut latest = query
             .summary
@@ -272,7 +317,7 @@ impl Playback {
                 &mut extent,
                 Some((point.at, point.at.saturating_add(point.period)).into()),
             );
-            if point.identity == latest_id {
+            if Some(point.identity) == latest_id {
                 latest = Some(point.at);
             }
         }
@@ -280,7 +325,17 @@ impl Playback {
         if latest.is_none() && latest_id.is_none() {
             latest = segments.last_key_value().map(|(_, at)| *at);
         }
-        let represented: HashSet<_> = points.iter().filter_map(|point| point.identity).collect();
+        if matches!(query.status, SyncStatus::Offline) {
+            // 服务端摘要可能包含未落盘的尾部，离线跟随只定位到缓存中确实存在的样本。
+            extent = query.local_extent;
+            latest = query
+                .coverage
+                .iter()
+                .filter_map(|entry| entry.data_range)
+                .map(|range| range.to - 1)
+                .max();
+        }
+        let represented: HashSet<_> = points.iter().map(|point| point.identity).collect();
         let mut marks = BTreeMap::<i64, bool>::new();
         for entry in query.events {
             let event = entry.event;
@@ -343,7 +398,7 @@ impl Playback {
             extent,
             latest,
             status: query.status,
-            count: points.len(),
+            segments: segment_ranges,
             truncated: query.truncated,
             points,
             gaps,
@@ -356,11 +411,36 @@ impl Playback {
         }
     }
 
-    pub(super) fn visible_count(&self, range: TimeRange) -> usize {
-        let first = self.points.partition_point(|point| point.at < range.from);
-        let last = self.points.partition_point(|point| point.at < range.to);
-        last - first
+    fn segments(&self) -> impl Iterator<Item = &[Point]> {
+        self.segments
+            .iter()
+            .map(|segment| &self.points[segment.clone()])
     }
+
+    pub(super) fn visible_count(&self, range: TimeRange) -> usize {
+        self.segments()
+            .map(|points| {
+                let first = points.partition_point(|point| point.at < range.from);
+                points[first..].partition_point(|point| point.at < range.to)
+            })
+            .sum()
+    }
+}
+
+/// 有序采样只取查询窗口、左侧仍可能生效的阶梯和决定右边界的后继。
+/// 相同毫秒的不同来源一起保留，由合并逻辑决定优先级。
+fn window_points<T>(points: &[T], range: TimeRange, at: impl Fn(&T) -> i64) -> &[T] {
+    let start = points
+        .partition_point(|p| at(p) < range.from)
+        .saturating_sub(1);
+    let end = points.partition_point(|p| at(p) < range.to);
+    let first = points.get(start).map_or(0, |p| {
+        points[..start].partition_point(|prev| at(prev) < at(p))
+    });
+    let last = points.get(end).map_or(end, |p| {
+        end + points[end..].partition_point(|next| at(next) == at(p))
+    });
+    &points[first..last]
 }
 
 fn reason_rank(reason: GapReason) -> u8 {
@@ -382,6 +462,43 @@ pub(super) struct Merged {
     pub(super) marks: Vec<Mark>,
 }
 
+fn step_end(at: i64, period: i64, next: Option<(i64, i64)>) -> i64 {
+    let nominal = at.saturating_add(period.max(1));
+    match next {
+        Some((time, next_period))
+            if time.saturating_sub(at) <= (3 * period.max(next_period)).max(10_000) =>
+        {
+            time
+        }
+        Some((time, _)) => nominal.min(time),
+        None => nominal,
+    }
+}
+
+/// 同一实时段已经按时间排好。滑轨只需一个通道，可直接遍历，不必建立三组阶梯和事件表。
+pub(super) fn live_intervals(
+    live: &VecDeque<LivePoint>,
+    range: TimeRange,
+    channel: usize,
+) -> impl Iterator<Item = ValidInterval> + '_ {
+    let first = live
+        .partition_point(|p| p.at < range.from)
+        .saturating_sub(1);
+    let last = live.partition_point(|p| p.at < range.to);
+    (first..last).filter_map(move |i| {
+        let point = &live[i];
+        let next = live.get(i + 1).map(|p| (p.at, p.period));
+        let from = point.at.max(range.from);
+        let to = step_end(point.at, point.period, next).min(range.to);
+        (from < to).then_some(ValidInterval {
+            from,
+            to,
+            value: point.values[channel]?,
+            break_before: false,
+        })
+    })
+}
+
 pub(super) fn merge(
     stored: Option<&Playback>,
     live: &VecDeque<LivePoint>,
@@ -391,24 +508,31 @@ pub(super) fn merge(
     let mut marks = BTreeMap::<i64, bool>::new();
     let mut by_id = HashMap::<SampleIdentity, Point>::new();
     if let Some(stored) = stored {
-        for &point in &stored.points {
-            if let Some(id) = point.identity {
-                by_id
-                    .entry(id)
-                    .and_modify(|old| {
-                        if point.source > old.source {
-                            *old = point;
-                        }
-                    })
-                    .or_insert(point);
-            }
+        // 每个时钟段分别二分，回拨后仍保留各段自己的前驱和后继。
+        let points = stored
+            .segments()
+            .flat_map(|segment| window_points(segment, range, |p| p.at));
+        for &point in points {
+            by_id
+                .entry(point.identity)
+                .and_modify(|old| {
+                    if point.source > old.source {
+                        *old = point;
+                    }
+                })
+                .or_insert(point);
         }
         evidence.extend(
+            // 视口外的缺口也可能截断左侧前驱，或使右侧阶梯提前结束。
             stored
                 .gaps
                 .iter()
-                .chain(&stored.states)
-                .filter(|item| item.range.intersects(range))
+                .chain(
+                    stored
+                        .states
+                        .iter()
+                        .filter(|item| item.range.intersects(range)),
+                )
                 .copied(),
         );
         marks.extend(
@@ -430,18 +554,21 @@ pub(super) fn merge(
         session.sort_unstable();
     }
     let mut epochs = HashMap::<u64, Segment>::new();
-    for point in live {
-        if let Some(stored) = point.identity.and_then(|id| by_id.get(&id)) {
+    let live_window = || {
+        super::live_segments(live)
+            .flat_map(|segment| window_points(segment, range, |point| point.at))
+    };
+    for point in live_window() {
+        if let Some(stored) = by_id.get(&point.identity) {
             epochs
                 .entry(point.epoch)
                 .and_modify(|old| *old = (*old).max(stored.segment))
                 .or_insert(stored.segment);
         }
     }
-    let mut usable_live = Vec::new();
     let mut previous = None::<(u64, Segment)>;
-    for &point in live {
-        let persisted = point.identity.and_then(|id| by_id.get(&id));
+    for &point in live_window() {
+        let persisted = by_id.get(&point.identity);
         let segment = persisted
             .map(|point| point.segment)
             .or_else(|| {
@@ -451,7 +578,7 @@ pub(super) fn merge(
             })
             .or_else(|| epochs.get(&point.epoch).copied())
             .or_else(|| {
-                let id = point.identity?;
+                let id = point.identity;
                 let session = sessions.get(&id.session_id)?;
                 let i = session.partition_point(|(seq, _)| *seq <= id.sample_seq);
                 let base = session.get(i.saturating_sub(1))?.1;
@@ -477,19 +604,16 @@ pub(super) fn merge(
             values: point.values,
             source: LIVE,
         };
-        if let Some(id) = point.identity {
-            by_id.insert(id, item);
-        } else {
-            usable_live.push(item);
-        }
+        by_id.insert(point.identity, item);
     }
-    let mut points: Vec<_> = by_id.into_values().chain(usable_live).collect();
+    let mut points: Vec<_> = by_id.into_values().collect();
     points.sort_unstable_by_key(|point| {
         (
             point.segment,
             point.at,
             point.source,
-            point.identity.map(|id| (id.session_id, id.sample_seq)),
+            point.identity.session_id,
+            point.identity.sample_seq,
         )
     });
     // 同段同毫秒只能拥有一个可见阶梯；相同来源时后写入的采样优先。
@@ -541,12 +665,11 @@ pub(super) fn merge(
         } else {
             persisted_next[i]
         };
-        let threshold = (3 * point.period.max(next.map_or(0, |next| next.period))).max(10_000);
-        let mut end = match next {
-            Some(next) if next.at.saturating_sub(point.at) <= threshold => next.at,
-            Some(next) => nominal.min(next.at),
-            None => nominal,
-        };
+        let mut end = step_end(
+            point.at,
+            point.period,
+            next.map(|next| (next.at, next.period)),
+        );
         if let Some(list) = gaps.get(&point.segment) {
             let start = list.partition_point(|gap| gap.to <= point.at);
             if let Some(gap) = list.get(start).filter(|gap| gap.from < end) {

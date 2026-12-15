@@ -20,7 +20,7 @@ jobs:
       bundle_version: ${{ steps.version.outputs.bundle_version }}
       prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Match the tag against the Cargo workspace
@@ -66,7 +66,7 @@ jobs:
     env:
       MACOSX_DEPLOYMENT_TARGET: "15.0"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -77,7 +77,7 @@ jobs:
         uses: swatinem/rust-cache@v2
 
       - name: Build native packages
-        run: cargo build --release ${{ matrix.packages }} --target ${{ matrix.target }}
+        run: cargo build --locked --release ${{ matrix.packages }} --target ${{ matrix.target }}
 
       - name: Prepare macOS app icon
         if: runner.os == 'macOS'
@@ -143,7 +143,7 @@ jobs:
             "dist/RemoteHelper-${{ matrix.target }}.dmg"
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.target }}
           if-no-files-found: error
@@ -159,9 +159,9 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: release-*
           merge-multiple: true
@@ -189,7 +189,7 @@ jobs:
           } > release-notes.md
 
       - name: Publish release and assets
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           name: RemoteHelper ${{ needs.validate-tag.outputs.version }}
           draft: false

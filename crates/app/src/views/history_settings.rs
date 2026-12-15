@@ -26,6 +26,13 @@ const DAY_MS: i64 = 86_400_000;
 // 管理连接可在空闲满一分钟后关闭，给最终请求留出余量。
 const CLOCK_REVIEW_LIMIT: Duration = Duration::from_secs(45);
 
+/// 监控页与设置页共享的历史来源。离线缓存和打开时的定位时间始终一起传递。
+#[derive(Clone, Default)]
+pub(crate) struct HistorySources {
+    pub(crate) sync: Option<Arc<HistorySync>>,
+    pub(crate) offline: Option<(HistoryCache, Option<i64>)>,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct HistoryPreferences {
     pub(crate) cache: CachePolicy,
@@ -183,8 +190,7 @@ impl HistorySettings {
     pub(crate) fn new(
         runtime: Handle,
         public_key: String,
-        sync: Option<Arc<HistorySync>>,
-        offline_cache: Option<HistoryCache>,
+        sources: HistorySources,
         preferences: HistoryPreferences,
         on_change: impl Fn(HistorySettingsChange, &mut Window, &mut App) + 'static,
         window: &mut Window,
@@ -196,8 +202,8 @@ impl HistorySettings {
             runtime,
             section: HistorySection::Cache,
             public_key,
-            sync,
-            offline_cache,
+            sync: sources.sync,
+            offline_cache: sources.offline.map(|(cache, _)| cache),
             on_change: Rc::new(on_change),
             source_generation: 0,
             server_generation: 0,
@@ -238,12 +244,9 @@ impl HistorySettings {
         cx.notify();
     }
 
-    pub(crate) fn set_sources(
-        &mut self,
-        sync: Option<Arc<HistorySync>>,
-        offline_cache: Option<HistoryCache>,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn set_sources(&mut self, sources: HistorySources, cx: &mut Context<Self>) {
+        let sync = sources.sync;
+        let offline_cache = sources.offline.map(|(cache, _)| cache);
         let same_sync = match (&self.sync, &sync) {
             (Some(old), Some(new)) => Arc::ptr_eq(old, new),
             (None, None) => true,
@@ -738,7 +741,7 @@ impl HistorySettings {
                             cx.notify();
                         })))
                     .children(self.snapshot.as_ref().is_none_or(|snapshot| !snapshot.can_manage).then(|| {
-                        hint("将此公钥加入服务端 config.toml 的 [history] 下的 admin_keys，然后重启服务端。该公钥也必须在 [web_panel] 的 authorized_keys 中。", cx)
+                        hint("将此公钥加入服务端 config.toml 的 [history] 下的 admin_keys 和 [server] 下的 authorized_keys，然后重启服务端。", cx)
                     })),
             ))
     }
@@ -1315,6 +1318,7 @@ fn storage_label(status: &StorageStatus) -> String {
 fn sync_label(status: &SyncStatus) -> String {
     match status {
         SyncStatus::Never => "尚未同步".into(),
+        SyncStatus::Offline => "离线查看".into(),
         SyncStatus::InProgress => "正在同步".into(),
         SyncStatus::Synced { at_ms } => format!("上次同步：{}", utc_label(Some(*at_ms))),
         SyncStatus::Failed { at_ms, reason } => {
@@ -1361,13 +1365,15 @@ mod tests {
     }
 
     #[test]
-    fn client_defaults_round_trip_and_prefetch_may_be_disabled() {
+    fn history_loads_on_demand_and_prefetch_is_opt_in() {
         let defaults = CachePolicy::default();
         let mut values = preference_values(defaults);
-        assert_eq!(values, [30, 512 * MIB, 7, 60, 300]);
-        values[2] = 0;
+        assert_eq!(values, [30, 512 * MIB, 0, 60, 300]);
         let prefs = validated_cache(true, values, defaults).unwrap();
         assert_eq!(prefs.cache.prefetch_days, 0);
         assert_eq!(prefs.trend_window, Duration::from_secs(300));
+        values[2] = 7;
+        let prefs = validated_cache(true, values, defaults).unwrap();
+        assert_eq!(prefs.cache.prefetch_days, 7);
     }
 }

@@ -1,38 +1,20 @@
-use anyhow::Result;
 use hwlib::motherboard::MotherboardGroup;
 use tracing::{info, warn};
 
-fn main() -> Result<()> {
+fn main() {
     // init tracing
     let _guard = common::logging::tracing_init(None, None, tracing::Level::INFO);
     info!("Starting motherboard test CLI");
 
     // Initialize driver
-    let driver_opt = match hwlib::driver::init_driver() {
-        Ok(()) => match hwlib::driver::get_driver() {
-            Ok(driver) => Some(driver),
-            Err(e) => {
-                warn!("Failed to get driver: {}", e);
-                None
-            }
-        },
-        Err(e) => {
-            warn!("Failed to init driver: {}", e);
-            None
-        }
-    };
-
     let mut mb_group = MotherboardGroup::new();
-
-    if let Some(driver) = driver_opt
-        && let Ok(pm) = driver.pawn_manager()
-    {
-        mb_group.set_pawn_manager(pm.clone());
-
-        // Run SuperIO diagnostic and print summary
-        if let Ok(pm_ref) = driver.pawn_manager() {
-            let pm_arc = pm_ref.clone();
-            let mut pm = pm_arc.lock().unwrap();
+    let manager = hwlib::driver::init_driver()
+        .and_then(|()| hwlib::driver::get_driver())
+        .and_then(|driver| driver.pawn_manager());
+    match manager {
+        Ok(manager) => {
+            mb_group.set_pawn_manager(manager.clone());
+            let mut pm = manager.lock().unwrap();
             let diag = hwlib::motherboard::superio::diagnose(&mut pm);
             println!("\n--- SuperIO Diagnostic ---");
             for line in diag {
@@ -48,6 +30,7 @@ fn main() -> Result<()> {
             }
             println!("--- End EC Diagnostic ---\n");
         }
+        Err(e) => warn!("Failed to initialize sensor driver: {e}"),
     }
 
     if let Err(e) = mb_group.detect_motherboards() {
@@ -72,6 +55,4 @@ fn main() -> Result<()> {
             }
         }
     }
-
-    Ok(())
 }

@@ -19,7 +19,8 @@ pub(crate) struct HistorySession {
 
 struct Directory {
     id: Id,
-    snapshot: Arc<HistorySnapshot>,
+    entries: std::vec::IntoIter<DirectoryEntry>,
+    age_cutoff_day: Option<i32>,
     range: TimeRange,
     next: u32,
     opened: Instant,
@@ -32,15 +33,13 @@ pub(crate) async fn handle(
     request: &HistoryRequest,
 ) -> HistoryResponse {
     let Some(public_key) = public_key else {
-        return error(
-            HistoryErrorCode::Unauthorized,
-            "历史请求需要已验证的扩展登录",
-        );
+        return error(HistoryErrorCode::Unauthorized, "请先登录再查询历史记录");
     };
     let Some(history) = state.history.as_ref() else {
         return error(HistoryErrorCode::Storage, "历史记录器不可用");
     };
-    let current_store = history.snapshot().store_id;
+    let snapshot = history.snapshot();
+    let current_store = snapshot.store_id;
     if matches!(request, HistoryRequest::Summary) {
         session.store_id = current_store;
         session.directory = None;
@@ -57,7 +56,7 @@ pub(crate) async fn handle(
         session.store_id = current_store;
     }
     match request {
-        HistoryRequest::Summary => HistoryResponse::Summary(summary(&history.snapshot())),
+        HistoryRequest::Summary => HistoryResponse::Summary(summary(&snapshot)),
         HistoryRequest::Days { range, cursor } => {
             if range.from >= range.to {
                 return error(HistoryErrorCode::InvalidRange, "历史范围必须为非空半开区间");
@@ -65,7 +64,10 @@ pub(crate) async fn handle(
             if cursor.is_none() {
                 session.directory = Some(Directory {
                     id: rand::random(),
-                    snapshot: history.snapshot(),
+                    entries: directory_entries(&snapshot, *range)
+                        .collect::<Vec<_>>()
+                        .into_iter(),
+                    age_cutoff_day: snapshot.retention.age_cutoff_day,
                     range: *range,
                     next: 0,
                     opened: Instant::now(),
@@ -83,21 +85,17 @@ pub(crate) async fn handle(
                     "请重新打开日目录",
                 );
             };
-            let mut entries = directory_entries(&directory.snapshot, *range)
-                .skip(directory.next as usize)
-                .take(DIRECTORY_PAGE + 1)
-                .collect::<Vec<_>>();
-            let next = if entries.len() == DIRECTORY_PAGE + 1 {
-                entries.pop();
+            let entries = directory.entries.by_ref().take(DIRECTORY_PAGE).collect();
+            let next = if directory.entries.as_slice().is_empty() {
+                None
+            } else {
                 directory.next += DIRECTORY_PAGE as u32;
                 Some(DirectoryCursor {
                     generation: directory.id,
                     offset: directory.next,
                 })
-            } else {
-                None
             };
-            let age_cutoff_day = directory.snapshot.retention.age_cutoff_day;
+            let age_cutoff_day = directory.age_cutoff_day;
             if next.is_none() {
                 session.directory = None;
             }
@@ -264,24 +262,13 @@ pub(super) fn summary(snapshot: &HistorySnapshot) -> HistorySummary {
         .values()
         .flat_map(|day| [day.data_range, day.gap_range])
         .flatten()
+        .chain(snapshot.tail_range)
         .fold(None::<TimeRange>, |range, (from, to)| {
             Some(range.map_or(TimeRange { from, to }, |old| TimeRange {
                 from: old.from.min(from),
                 to: old.to.max(to),
             }))
         });
-    let range = snapshot.latest_wall_ms.map_or(range, |at| {
-        Some(range.map_or(
-            TimeRange {
-                from: at,
-                to: at.saturating_add(1),
-            },
-            |range| TimeRange {
-                from: range.from.min(at),
-                to: range.to.max(at.saturating_add(1)),
-            },
-        ))
-    });
     HistorySummary {
         store_id: snapshot.store_id,
         latest_wall_ms: snapshot.latest_wall_ms,

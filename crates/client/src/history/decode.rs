@@ -18,6 +18,16 @@ pub(super) struct Decoder {
     catalogs: HashMap<u32, Arc<Catalog>>,
     segment: u64,
     session_definitions: usize,
+    blocks: Vec<BlockRun>,
+}
+
+/// 同一会话、时钟段内连续且时间不重叠的压缩块。只在前缀校验时建索引。
+struct BlockRun {
+    session_ref: u64,
+    segment: u64,
+    start: u64,
+    /// 每块最后一个样本的时刻和包尾偏移。
+    ends: Vec<(i64, u64)>,
 }
 
 impl Decoder {
@@ -35,7 +45,36 @@ impl Decoder {
             catalogs: HashMap::new(),
             segment: 0,
             session_definitions: 0,
+            blocks: Vec::new(),
         })
+    }
+
+    /// 每个有序段保留相交块、左邻块及首个包含右邻点的块。
+    /// 不跨过定义、缺口或事件。旧副本若部分被新代号遮盖，邻点需逐样本判定。
+    pub fn skipped_blocks(
+        &self,
+        playback: &Playback,
+        source: HistorySource,
+    ) -> impl Iterator<Item = (u64, u64)> + use<'_> {
+        let masked = matches!(source, HistorySource::Sealed { day, current: false, .. }
+            if playback.age.contains_key(&day));
+        let range = playback.range;
+        self.blocks
+            .iter()
+            .filter(move |_| !masked)
+            .flat_map(move |run| {
+                let left = run
+                    .ends
+                    .partition_point(|&(at, _)| at < range.from)
+                    .saturating_sub(1);
+                let right = run.ends.partition_point(|&(at, _)| at < range.to);
+                let before = left.checked_sub(1).map(|i| (run.start, run.ends[i].1));
+                let after = run.ends.get(right).and_then(|&(_, start)| {
+                    let end = run.ends.last()?.1;
+                    (start < end).then_some((start, end))
+                });
+                [before, after].into_iter().flatten()
+            })
     }
 
     pub fn packet(
@@ -51,6 +90,30 @@ impl Decoder {
                     .or_insert_with(|| Arc::new(catalog));
             }
             Packet::Block(block) => {
+                if playback.is_none() {
+                    let first = block.frames[0].time_ms;
+                    let last = block.frames.last().unwrap().time_ms;
+                    if self.blocks.last().is_none_or(|run| {
+                        run.session_ref != block.session_ref
+                            || run.segment != block.segment
+                            || run
+                                .ends
+                                .last()
+                                .is_none_or(|&(at, end)| end != self.offset || first <= at)
+                    }) {
+                        self.blocks.push(BlockRun {
+                            session_ref: block.session_ref,
+                            segment: block.segment,
+                            start: self.offset,
+                            ends: Vec::new(),
+                        });
+                    }
+                    self.blocks
+                        .last_mut()
+                        .unwrap()
+                        .ends
+                        .push((last, self.offset + len as u64));
+                }
                 let session = self
                     .context
                     .session(block.session_ref)
@@ -247,7 +310,11 @@ impl Playback {
             }
             let slot = &mut self.neighbors.entry(key).or_default()[usize::from(!before)];
             if slot.as_ref().is_none_or(|old| {
-                (before && old.frame.time_ms < time) || (!before && old.frame.time_ms > time)
+                (before && old.frame.time_ms < time)
+                    || (!before && old.frame.time_ms > time)
+                    || (old.frame.time_ms == time
+                        && old.source == source
+                        && old.identity.sample_seq < identity.sample_seq)
             }) {
                 *slot = Some(sample);
             }
@@ -268,7 +335,8 @@ impl Playback {
 
     fn gap(&mut self, gap: Gap, source: HistorySource) {
         let span = (gap.from_ms, gap.to_ms).into();
-        if self.covered(source, span, true) || !self.range.intersects(span) {
+        // 即使缺口在视口外，它也可能截断跨进视口的阶梯。
+        if self.covered(source, span, true) || !with_neighbors(self.range).intersects(span) {
             return;
         }
         if self.gaps.len() >= MAX_EVENTS {

@@ -1,6 +1,7 @@
 use crate::notifications::Notices;
 use crate::preferences::{ClientPreferences, RefreshRate};
 use crate::ui::{ConnectionStatus, panel, request_error, trend_title};
+use crate::views::history_settings::{HistoryPreferences, HistorySources};
 use crate::views::trend::{Overview, OverviewPlan, Playback, SERIES, TrendPlot, series_colors};
 use client::history::{HistoryCache, HistoryError, HistoryQuery, HistorySync, SyncStatus};
 use common::{Request, Response, SystemInfo, history_api::TimeRange};
@@ -29,13 +30,32 @@ fn refresh_intervals() -> impl Iterator<Item = (Option<u64>, &'static str)> {
         .chain([(None, "暂停")])
 }
 
+fn covers(band: TimeRange, visible: TimeRange) -> bool {
+    band.from <= visible.from && visible.to <= band.to
+}
+
+/// 小幅平移沿用已读数据。大幅放大后丢弃宽窗口，重新读取目标范围的完整细节。
+fn query_window(previous: Option<TimeRange>, visible: TimeRange) -> TimeRange {
+    let pad = (visible.to.saturating_sub(visible.from) / 8).clamp(30_000, 6 * 60 * 60_000);
+    let next = TimeRange {
+        from: visible.from.saturating_sub(pad),
+        to: visible.to.saturating_add(pad),
+    };
+    previous
+        .filter(|&old| {
+            covers(old, visible)
+                && old.to.abs_diff(old.from) <= next.to.abs_diff(next.from).saturating_mul(2)
+        })
+        .unwrap_or(next)
+}
+
 pub(crate) struct Dashboard {
-    latest: Option<SystemInfo>,
+    metrics: Entity<MetricCards>,
     trend: Entity<TrendPlot>,
     interval: Option<u64>,
-    visible: [bool; 3],
+    header: Entity<TrendHeader>,
     refresh_failed: bool,
-    poll_active: bool,
+    active: bool,
     history_task: Option<Task<()>>,
     _polling: Task<()>,
 }
@@ -43,6 +63,7 @@ pub(crate) struct Dashboard {
 impl Dashboard {
     pub(crate) fn new(
         runtime: Handle,
+        client: Option<client::Client>,
         notices: Notices,
         connection_status: Entity<ConnectionStatus>,
         cx: &mut Context<Self>,
@@ -51,14 +72,22 @@ impl Dashboard {
         let trend = cx.new(TrendPlot::new);
         trend.update(cx, |plot, cx| plot.set_interval(interval, cx));
         let polling = cx.spawn(async move |this, cx| {
+            let Some(client) = client else {
+                return;
+            };
             while let Ok(interval) =
-                this.update(cx, |view, _| view.interval.filter(|_| view.poll_active))
+                this.update(cx, |view, _| view.interval.filter(|_| view.active))
             {
                 if let Some(interval_ms) = interval {
-                    let task = runtime.spawn(client::send_request(Request::GetStatus {
-                        interval_ms: Some(interval_ms),
+                    let client = client.clone();
+                    let mut task = AbortWork(runtime.spawn(async move {
+                        client
+                            .send_request(Request::GetStatus {
+                                interval_ms: Some(interval_ms),
+                            })
+                            .await
                     }));
-                    let response = task.await;
+                    let response = (&mut task.0).await;
                     let status = if matches!(response, Ok(Ok(_))) {
                         ConnectionStatus::Online
                     } else {
@@ -72,7 +101,7 @@ impl Dashboard {
                     };
                     if this
                         .update(cx, |view, cx| {
-                            if !view.poll_active {
+                            if !view.active {
                                 return;
                             }
                             connection_status
@@ -86,7 +115,6 @@ impl Dashboard {
                                 }
                                 Err(_) => {}
                             }
-                            cx.notify();
                         })
                         .is_err()
                     {
@@ -99,12 +127,15 @@ impl Dashboard {
             }
         });
         Self {
-            latest: None,
+            metrics: cx.new(|_| MetricCards { latest: None }),
+            header: cx.new(|_| TrendHeader {
+                trend: trend.clone(),
+                visible: [true; SERIES.len()],
+            }),
             trend,
             interval,
-            visible: [true; 3],
             refresh_failed: false,
-            poll_active: true,
+            active: true,
             history_task: None,
             _polling: polling,
         }
@@ -118,11 +149,18 @@ impl Dashboard {
         ];
         self.trend
             .update(cx, |plot, cx| plot.record_live(&info, values, cx));
-        self.latest = Some(info);
+        self.metrics.update(cx, |cards, cx| {
+            if cards.replace_if_new(info) {
+                cx.notify();
+            }
+        });
         self.refresh_failed = false;
     }
 
     fn set_interval(&mut self, interval: Option<u64>, cx: &mut Context<Self>) {
+        if self.interval == interval {
+            return;
+        }
         if self.interval.is_none() {
             self.refresh_failed = false;
         }
@@ -143,8 +181,8 @@ impl Dashboard {
         }
     }
 
-    pub(crate) fn set_polling(&mut self, active: bool, cx: &mut Context<Self>) {
-        self.poll_active = active;
+    pub(crate) fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        self.active = active;
         if !active {
             self.clear_chart_hover(cx);
         }
@@ -153,15 +191,16 @@ impl Dashboard {
     pub(crate) fn history_sources(
         &mut self,
         runtime: Handle,
-        sync: Option<Arc<HistorySync>>,
-        cache: Option<HistoryCache>,
-        anchor: Option<i64>,
-        window: Duration,
-        refresh: Duration,
+        sources: HistorySources,
+        preferences: HistoryPreferences,
         clear: bool,
         cx: &mut Context<Self>,
     ) {
         self.history_task = None;
+        let HistorySources { sync, offline } = sources;
+        let (cache, anchor) = offline.map_or((None, None), |(cache, at)| (Some(cache), at));
+        let window = preferences.trend_window;
+        let refresh = preferences.cache.refresh_interval;
         let window_ms = window.as_millis().clamp(1, i64::MAX as u128) as i64;
         self.trend.update(cx, |plot, cx| {
             plot.set_history_window(window_ms as u64, cx);
@@ -174,7 +213,8 @@ impl Dashboard {
         }
         let offline = sync.is_none();
         self.history_task = Some(cx.spawn(async move |this, cx| {
-            let mut read_cache = cache;
+            let mut updates = sync.as_ref().map(|sync| sync.subscribe());
+            let mut requested_days = None;
             let mut query_band = None;
             let mut query_pending = true;
             let mut online_error = None;
@@ -185,8 +225,16 @@ impl Dashboard {
             )> = None;
             let mut active: Option<AbortWork<Result<HistoryCache, HistoryError>>> = None;
             let mut deadline = Instant::now();
-            while let Ok(viewport) = this.update(cx, |view, cx| view.trend.read(cx).history_range())
-            {
+            while let Ok(state) = this.update(cx, |view, cx| {
+                view.active.then(|| view.trend.read(cx).history_range())
+            }) {
+                let Some(viewport) = state else {
+                    // 离开监控页后让在途同步收尾，不再发起新的下载或图表查询。
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+                    continue;
+                };
                 let fallback = || {
                     let to = anchor.unwrap_or_else(wall_ms).saturating_add(1);
                     TimeRange {
@@ -195,20 +243,25 @@ impl Dashboard {
                     }
                 };
                 let visible = viewport.unwrap_or_else(fallback);
-                if query_band
-                    .is_none_or(|band: TimeRange| visible.from < band.from || visible.to > band.to)
-                {
-                    let pad = (visible.to.saturating_sub(visible.from) / 8)
-                        .clamp(30_000, 6 * 60 * 60_000);
-                    query_band = Some(TimeRange {
-                        from: visible.from.saturating_sub(pad),
-                        to: visible.to.saturating_add(pad),
-                    });
-                    active = None;
+                let band = query_window(query_band, visible);
+                if query_band != Some(band) {
+                    query_band = Some(band);
                     query_pending = true;
+                }
+                // 网络按日续传，同一天内拖动或跟随不打断下载。
+                let days = HistorySync::visible_days(visible);
+                let latest_day = (visible.to - 1).div_euclid(86_400_000);
+                if requested_days.is_none_or(|(old, day)| !covers(old, days) || day != latest_day) {
+                    active = None;
+                    requested_days = Some((days, latest_day));
                     deadline = Instant::now() + Duration::from_millis(150);
                 }
-                let band = query_band.unwrap_or(visible);
+                if let Some(receiver) = &mut updates
+                    && receiver.has_changed().unwrap_or(false)
+                {
+                    receiver.borrow_and_update();
+                    query_pending = true;
+                }
                 if overview_work
                     .as_ref()
                     .is_some_and(|(_, work)| work.0.is_finished())
@@ -231,8 +284,7 @@ impl Dashboard {
                 if active.as_ref().is_some_and(|work| work.0.is_finished()) {
                     let mut completed = active.take().expect("已完成的历史同步任务");
                     match (&mut completed.0).await {
-                        Ok(Ok(cache)) => {
-                            read_cache = Some(cache);
+                        Ok(Ok(_)) => {
                             online_error = None;
                         }
                         Ok(Err(err)) => {
@@ -251,9 +303,10 @@ impl Dashboard {
                         };
                 }
                 if query_pending {
-                    if let Some(cache) = read_cache
-                        .clone()
-                        .or_else(|| sync.as_ref().and_then(|sync| sync.active_cache()))
+                    if let Some(cache) = sync
+                        .as_ref()
+                        .and_then(|sync| sync.active_cache())
+                        .or_else(|| cache.clone())
                     {
                         let query_cache = cache.clone();
                         let mut work =
@@ -301,12 +354,12 @@ impl Dashboard {
                                     }
                                 }
                             }
-                            if offline || online_error.is_some() {
+                            if offline {
+                                query.status = SyncStatus::Offline;
+                            } else if let Some(reason) = &online_error {
                                 query.status = SyncStatus::Failed {
                                     at_ms: wall_ms(),
-                                    reason: online_error
-                                        .clone()
-                                        .unwrap_or_else(|| "离线查看".into()),
+                                    reason: reason.clone(),
                                 };
                             }
                             let mut prepare = AbortWork(
@@ -318,7 +371,7 @@ impl Dashboard {
                             let applied = this.update(cx, |view, cx| {
                                 let visible =
                                     view.trend.read(cx).history_range().unwrap_or(visible);
-                                if visible.from < band.from || visible.to > band.to {
+                                if !view.active || query_window(Some(band), visible) != band {
                                     return false;
                                 }
                                 view.trend
@@ -341,8 +394,9 @@ impl Dashboard {
                     && Instant::now() >= deadline
                     && let Some(sync) = sync.clone()
                 {
+                    requested_days = Some((days, latest_day));
                     active = Some(AbortWork(
-                        runtime.spawn(async move { sync.refresh(Some(band)).await }),
+                        runtime.spawn(async move { sync.refresh(Some(visible)).await }),
                     ));
                 }
                 cx.background_executor()
@@ -408,66 +462,78 @@ impl Dashboard {
             .child(menu)
     }
 
-    fn render_chart(&self, cx: &mut Context<Self>) -> Div {
-        let muted = cx.theme().muted_foreground;
-        let colors = series_colors(cx);
-
+    fn render_chart(&self, cx: &App) -> Div {
         panel(cx)
             .flex_grow_1()
             .flex_shrink_0()
             .gap_3()
             .p_4()
-            .border_color(cx.theme().border.opacity(0.62))
             .child(
-                h_flex()
-                    .justify_between()
-                    .flex_shrink_0()
-                    .gap_3()
-                    .child(trend_title())
-                    .child(h_flex().flex_shrink_0().gap_1().children(
-                        SERIES.iter().enumerate().map(|(index, label)| {
-                            let color = colors[index];
-                            let active = self.visible[index];
-                            let indicator = if active { color } else { muted.opacity(0.6) };
-                            Button::new(("series", index))
-                                .small()
-                                .accessibility_label(*label)
-                                .toggled(active)
-                                .custom(
-                                    ButtonCustomVariant::new(cx)
-                                        .color(color.opacity(if active { 0.07 } else { 0. }))
-                                        .foreground(if active {
-                                            cx.theme().foreground
-                                        } else {
-                                            muted
-                                        })
-                                        .hover(color.opacity(0.18))
-                                        .active(color.opacity(0.25)),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap_1p5()
-                                        .child(
-                                            div().w(px(9.)).h(px(2.)).rounded_full().bg(indicator),
-                                        )
-                                        .child(*label),
-                                )
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.visible[index] = !view.visible[index];
-                                    view.trend.update(cx, |plot, cx| {
-                                        plot.set_visible(index, view.visible[index], cx)
-                                    });
-                                    cx.notify();
-                                }))
-                        }),
-                    )),
+                self.header.clone().cached(
+                    StyleRefinement::default()
+                        .w_full()
+                        .h(rems(1.75))
+                        .flex_shrink_0(),
+                ),
             )
             .child(
                 v_flex()
                     .flex_grow_1()
                     .flex_shrink_0()
-                    .min_h(px(240.))
+                    .min_h(px(208.))
                     .child(self.trend.clone()),
+            )
+    }
+}
+
+/// 图例只因交互而变化，绘图时不需要重新构建按钮和监听器。
+struct TrendHeader {
+    trend: Entity<TrendPlot>,
+    visible: [bool; SERIES.len()],
+}
+
+impl Render for TrendHeader {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let colors = series_colors(cx);
+        h_flex()
+            .size_full()
+            .justify_between()
+            .gap_3()
+            .child(trend_title())
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_1p5()
+                    .children(SERIES.iter().enumerate().map(|(index, label)| {
+                        let color = colors[index];
+                        let active = self.visible[index];
+                        let indicator = if active { color } else { muted.opacity(0.6) };
+                        Button::new(("series", index))
+                            .small()
+                            .accessibility_label(*label)
+                            .toggled(active)
+                            .custom(
+                                ButtonCustomVariant::new(cx)
+                                    .color(color.opacity(if active { 0.10 } else { 0. }))
+                                    .foreground(if active { cx.theme().foreground } else { muted })
+                                    .hover(color.opacity(0.18))
+                                    .active(color.opacity(0.25)),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .child(div().w(px(12.)).h(px(3.)).rounded_full().bg(indicator))
+                                    .child(*label),
+                            )
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.visible[index] = !view.visible[index];
+                                view.trend.update(cx, |plot, cx| {
+                                    plot.set_visible(index, view.visible[index], cx)
+                                });
+                                cx.notify();
+                            }))
+                    })),
             )
     }
 }
@@ -479,29 +545,65 @@ impl Render for Dashboard {
             .size_full()
             .overflow_y_scroll()
             .gap_3()
-            .p_3()
+            .p_4()
+            // 卡片有独立的通知边界和确定的高度，趋势图动画帧可直接复用其布局和绘制。
             .child(
-                panel(cx)
-                    .flex_shrink_0()
-                    .flex_row()
-                    .items_stretch()
-                    .gap_0()
-                    .p_0()
-                    .child(cpu_card(self.latest.as_ref(), cx).flex_1())
-                    .child(
-                        memory_card(self.latest.as_ref(), cx)
-                            .flex_1()
-                            .border_l_1()
-                            .border_color(cx.theme().border),
-                    )
-                    .child(
-                        gpu_card(self.latest.as_ref(), cx)
-                            .flex_1()
-                            .border_l_1()
-                            .border_color(cx.theme().border),
-                    ),
+                self.metrics.clone().cached(
+                    StyleRefinement::default()
+                        .w_full()
+                        .h(rems(9.5))
+                        .flex_shrink_0(),
+                ),
             )
             .child(self.render_chart(cx))
+    }
+}
+
+struct MetricCards {
+    latest: Option<SystemInfo>,
+}
+
+impl MetricCards {
+    // 刷新间隔可能短于服务端采样周期，相同的采样无需重绘。
+    fn replace_if_new(&mut self, info: SystemInfo) -> bool {
+        if self
+            .latest
+            .as_ref()
+            .is_some_and(|last| last.sample_identity == info.sample_identity)
+        {
+            return false;
+        }
+        self.latest = Some(info);
+        true
+    }
+}
+
+impl Render for MetricCards {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        static NUMBERS: std::sync::LazyLock<FontFeatures> =
+            std::sync::LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
+        let info = self.latest.as_ref();
+        let divider = cx.theme().border;
+        panel(cx)
+            .size_full()
+            .flex_row()
+            .items_stretch()
+            .gap_0()
+            .p_0()
+            .font_features(NUMBERS.clone())
+            .child(cpu_card(info, cx).flex_1())
+            .child(
+                memory_card(info, cx)
+                    .flex_1()
+                    .border_l_1()
+                    .border_color(divider),
+            )
+            .child(
+                gpu_card(info, cx)
+                    .flex_1()
+                    .border_l_1()
+                    .border_color(divider),
+            )
     }
 }
 
@@ -555,22 +657,20 @@ fn gpu_card(info: Option<&SystemInfo>, cx: &App) -> Div {
         .map(|usage| usage as f32);
     let memory = info.and_then(|info| {
         Some(format!(
-            "{:.1} / {}",
+            "{:.1} / {:.1} GiB",
             gib_value(info.gpu_memory_usage?),
-            gibibytes(info.gpu_total_memory?)
+            gib_value(info.gpu_total_memory?)
         ))
     });
-    let model = info.and_then(|info| info.gpu_model.as_deref());
-    let temperature = info
-        .and_then(|info| info.gpu_temperature)
-        .map(|value| format!("{value:.1} °C"));
-    let power = info
-        .and_then(|info| info.gpu_power_watts)
-        .map(|value| format!("{value:.1} W"));
-    let sensors = match (temperature, power) {
-        (Some(temperature), Some(power)) => Some(format!("{temperature} · {power}")),
-        (temperature, power) => temperature.or(power),
-    };
+    let model = info
+        .and_then(|info| info.gpu_model.as_deref())
+        .filter(|name| !name.is_empty());
+    let sensors = info.and_then(|info| match (info.gpu_temperature, info.gpu_power_watts) {
+        (Some(t), Some(w)) => Some(format!("{t:.1} °C · {w:.1} W")),
+        (Some(t), None) => Some(format!("{t:.1} °C")),
+        (None, Some(w)) => Some(format!("{w:.1} W")),
+        (None, None) => None,
+    });
     metric_card(2, IconName::Monitor, percent, model, cx)
         .child(metric_row("显存", memory, cx))
         .child(metric_row("温度 / 功率", sensors, cx))
@@ -586,36 +686,58 @@ fn metric_card(
     let color = series_colors(cx)[index];
     let theme = cx.theme();
     let percent = percent.filter(|value| value.is_finite());
+    let value = percent.map_or_else(|| SharedString::from("—"), |v| format!("{v:.1}").into());
     v_flex()
         .min_w_0()
-        .p_3()
-        .gap_1p5()
+        .px_4()
+        .py_3()
+        .justify_between()
         .child(
             h_flex()
                 .gap_2()
+                .justify_between()
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(18.))
-                        .text_color(color)
-                        .child(Icon::from(icon).small()),
+                    h_flex()
+                        .gap_2()
+                        .text_sm()
+                        .font_semibold()
+                        .child(
+                            h_flex()
+                                .justify_center()
+                                .size(rems(1.75))
+                                .rounded_md()
+                                .bg(color.opacity(0.11))
+                                .text_color(color)
+                                .child(Icon::from(icon).small()),
+                        )
+                        .child(SERIES[index]),
                 )
-                .child(div().text_sm().font_semibold().child(SERIES[index])),
-        )
-        .child(
-            div()
-                .text_size(px(23.))
-                .font_semibold()
-                .child(percent.map_or_else(|| "—".into(), |value| format!("{value:.1}%"))),
+                .child(
+                    h_flex()
+                        .items_baseline()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_size(rems(1.625))
+                                .line_height(rems(2.))
+                                .font_semibold()
+                                .child(value),
+                        )
+                        .children(percent.map(|_| {
+                            div()
+                                .text_sm()
+                                .font_medium()
+                                .text_color(theme.muted_foreground)
+                                .child("%")
+                        })),
+                ),
         )
         .child(
             div()
                 .h_1()
                 .w_full()
                 .rounded_full()
-                .bg(color.opacity(0.12))
+                .bg(color.opacity(0.13))
                 .child(
                     div()
                         .h_full()
@@ -629,7 +751,10 @@ fn metric_card(
                 .truncate()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(subtitle.unwrap_or("设备信息不可用").to_string()),
+                .child(subtitle.map_or_else(
+                    || SharedString::from("设备信息不可用"),
+                    |name| name.to_owned().into(),
+                )),
         )
 }
 
@@ -638,13 +763,18 @@ fn metric_row(label: &'static str, value: Option<String>, cx: &App) -> Div {
         .justify_between()
         .gap_1()
         .text_xs()
-        .child(div().text_color(cx.theme().muted_foreground).child(label))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_color(cx.theme().muted_foreground)
+                .child(label),
+        )
         .child(
             div()
                 .text_color(cx.theme().foreground)
                 .font_medium()
                 .truncate()
-                .child(value.unwrap_or_else(|| "—".to_string())),
+                .child(value.map_or_else(|| SharedString::from("—"), Into::into)),
         )
 }
 
@@ -658,4 +788,50 @@ fn gibibytes(bytes: u64) -> String {
 
 fn usage(used: u64, total: u64) -> Option<f32> {
     (total > 0).then(|| used as f32 / total as f32 * 100.)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HistorySync, MetricCards, TimeRange, covers, query_window};
+    use common::{SampleIdentity, SystemInfo};
+
+    #[test]
+    fn sliding_within_a_day_requeries_locally_without_restarting_sync() {
+        let first = query_window(None, (600_000, 610_000).into());
+        assert_eq!(first, query_window(Some(first), (620_000, 630_000).into()));
+        let next = query_window(Some(first), (640_000, 650_000).into());
+        assert_ne!(first, next);
+        let days = HistorySync::visible_days(first);
+        assert!(covers(days, HistorySync::visible_days(next)));
+        assert!(!covers(
+            days,
+            HistorySync::visible_days((86_390_000, 86_410_000).into())
+        ));
+    }
+
+    #[test]
+    fn zoom_in_replaces_a_wide_possibly_truncated_query() {
+        let full = query_window(None, (-86_400_000, 86_400_000).into());
+        let detail: TimeRange = (120_000, 420_000).into();
+        let band = query_window(Some(full), detail);
+        assert_eq!(band, query_window(None, detail));
+        assert_ne!(full, band);
+        assert!(covers(band, detail));
+    }
+
+    #[test]
+    fn metric_cards_skip_only_identical_samples() {
+        let sample = |session, seq| SystemInfo {
+            sample_identity: SampleIdentity {
+                session_id: [session; 16],
+                sample_seq: seq,
+            },
+            ..SystemInfo::default()
+        };
+        let mut cards = MetricCards { latest: None };
+        assert!(cards.replace_if_new(sample(1, 1)));
+        assert!(!cards.replace_if_new(sample(1, 1)));
+        assert!(cards.replace_if_new(sample(1, 2)));
+        assert!(cards.replace_if_new(sample(2, 2)));
+    }
 }

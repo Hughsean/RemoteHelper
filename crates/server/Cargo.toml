@@ -1,6 +1,6 @@
 [package]
 name = "RemoteHelperServer"
-version = "3.0.0"
+version.workspace = true
 authors.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,25 +10,23 @@ publish.workspace = true
 anyhow.workspace = true
 base64.workspace = true
 common.workspace = true
-dirs.workspace = true
 ed25519-dalek.workspace = true
 history.workspace = true
 hwlib.workspace = true
 nvml-wrapper.workspace = true
 rand.workspace = true
 reqwest.workspace = true
+rpassword.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 sysinfo.workspace = true
 time.workspace = true
 tokio.workspace = true
-tokio.features = ["full"]
+tokio.features = ["io-util", "net", "process", "signal", "sync"]
 toml.workspace = true
 toml_edit.workspace = true
 tracing.workspace = true
-tracing-appender.workspace = true
-tracing-subscriber.workspace = true
 x25519-dalek.workspace = true
 
 [target.'cfg(windows)'.dependencies]
